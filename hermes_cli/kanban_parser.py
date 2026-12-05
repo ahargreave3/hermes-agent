@@ -323,6 +323,12 @@ _SPECS = [
                   "Repeated same-kind re-blocks after unblock route the task to "
                   "triage to break unblock loops. Omit for a generic block."),
     ], help="Mark one or more tasks blocked"),
+    _cmd("escalate", [
+        _TASK_ID,
+        _arg("question", nargs="*", help="The decision/approval/answer that is pending (recorded on the card)"),
+        _arg("--target", help="Human to notify: a name from kanban.escalation_channels "
+                             "(default: kanban.default_escalation_target)."),
+    ], help="Escalate a task to a human: notify their channel and park the card blocked"),
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),

@@ -203,6 +203,36 @@ KANBAN_BLOCK_SCHEMA = _schema(
     ["reason"],
 )
 
+KANBAN_ESCALATE_SCHEMA = _schema(
+    "kanban_escalate",
+    (
+        "Escalate this card to a human. Posts the pending question to the target "
+        "human's chat channel, leaves an answer-pending notice on the card for the "
+        "requesting agent, and parks the card blocked (needs_input) so it cannot "
+        "silently close. Use this instead of writing 'escalated to <name>' in a "
+        "completion summary — prose escalations notify nobody. If the target has no "
+        "notification channel configured, or nothing delivers the notification, the "
+        "call fails loudly, the card stays open marked 'escalation undeliverable', "
+        "and kanban_complete refuses to close it until the escalation is delivered. "
+        "This ends your current run: after a successful escalation, stop working."
+    ),
+    {
+        "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "question": _prop("string", (
+            "The decision, approval, or answer that is pending, in one or two "
+            "sentences. Don't paste the whole conversation; the human has the card "
+            "and can ask follow-ups there."
+        )),
+        "target": _prop("string", (
+            "Who to escalate to: a name with a configured route in "
+            "kanban.escalation_channels (e.g. 'andrew'). Omit to use "
+            "kanban.default_escalation_target."
+        )),
+    },
+    ["question"],
+)
+
+
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (

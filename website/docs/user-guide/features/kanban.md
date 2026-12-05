@@ -466,6 +466,7 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_request_review` | Start same-card review with a durable `summary`, optional `metadata`, and optional reviewer profile. The task moves to `review`; this is not a block. | `summary` |
 | `kanban_request_changes` | Reviewer verdict from an active review run. Closes that run, reapplies parent gating, and routes the task to its original implementer without block-loop accounting. | `reason` |
 | `kanban_block` | Stop work and route by why: `kind=dependency` (waits in `todo`, auto-resumes when an incomplete parent finishes; with no open parent it is recorded as `needs_input` instead, since the wait could never be satisfied), `needs_input`/`capability`/`transient` (surface to a human). Repeated same-kind re-blocks auto-escalate to `triage`. | `reason` |
+| `kanban_escalate` | Escalate to a **named human**: posts the pending question to that human's chat channel, leaves an answer-pending notice on the card for the requesting agent, and parks the card `blocked`/`needs_input`. Ends the run. Use this instead of writing "escalated to <name>" in a completion summary. | `question` (optional `target`) |
 | `kanban_heartbeat` | Signal liveness during long operations. Pure side-effect. | — |
 | `kanban_comment` | Append a durable note to the task thread. | `task_id`, `body` |
 | `kanban_attach` | Attach a file to a task by passing its bytes inline (base64); stored under the task's attachments dir (25 MB cap). | file bytes + name |
@@ -474,6 +475,30 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_create` | (Orchestrators) fan out into child tasks with an `assignee`, optional `parents`, `skills`, etc. Returns `gated: true` + `gated_by` when an open parent parked the new card in `todo`. | `title`, `assignee` |
 | `kanban_link` | (Orchestrators) add a `parent_id → child_id` dependency edge after the fact. Returns `gated: true` when the child was `ready` and got demoted back to `todo` because the parent is not done — the child will only run after the parent completes. Refused with `child is already running` when the child is already claimed — an edge added after the claim cannot serialise the run (a worker may still link its *own* running card ahead of a `kind=dependency` block). | `parent_id`, `child_id` |
 | `kanban_unblock` | (Orchestrators) restore a blocked task to its source phase (`review` or `ready`), or `todo` while a parent remains open. | `task_id` |
+
+### Escalating to a human
+
+An escalation is a **state**, not a sentence. Writing "escalated to Andrew" in a completion summary notifies nobody: the card closes `done` and the question dies with the transcript. `kanban_escalate` (CLI: `hermes kanban escalate <id> "question" --target andrew`) is the supported action:
+
+1. resolves the target's chat channel from config,
+2. fires the `kanban_task_escalated` lifecycle hook, which delivers the notification (card id, title, the pending question, board link) to that channel **and** a "approval or answers are pending" message to the requesting agent's channel,
+3. records the delivery evidence on an `escalated` task event and adds an answer-pending comment to the card,
+4. parks the card `blocked`/`needs_input`. The run ends there; a human answers by unblocking (or commenting, then unblocking), and the card is resumed normally.
+
+```yaml
+kanban:
+  # Who can be escalated to, and where each notification lands. A bare string is a
+  # Slack channel id; a mapping may set platform (default "slack") and channel.
+  escalation_channels:
+    andrew: C0XXXXXXXXX
+    corvix: C0YYYYYYYYY
+  # Target used when kanban_escalate omits one. "" = the only configured route.
+  default_escalation_target: andrew
+```
+
+Profile homes that define no `kanban.escalation_channels` of their own inherit the root home's map, so one edit covers every agent.
+
+**Failure is loud.** If the target has no configured channel, or no plugin consumes `kanban_task_escalated` and reports delivery, the card is *still* parked but recorded as `escalation_undeliverable` with the reason on the card — and `kanban_complete` raises `EscalationPendingError` until a notification is delivered (`force=True` is the explicit operator override). A card whose escalation never reached a human cannot close silently.
 
 A typical worker turn looks like:
 
