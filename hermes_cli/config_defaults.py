@@ -1895,6 +1895,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
+        # Where a human escalation is delivered (`kanban_escalate` / `hermes kanban escalate`).
+        # Maps a human (lower-case name, e.g. "andrew") or a profile name (e.g. "corvix") to the
+        # chat channel the kanban_task_escalated hook posts to. A bare string is a Slack channel
+        # id; a mapping may set "platform" (default "slack") and "channel". A target with no entry
+        # makes the escalation UNDELIVERABLE: the card is parked blocked, the failure is recorded
+        # on the card, and kanban_complete refuses to close it. Profile homes that define no
+        # routes inherit the root home's map.
+        "escalation_channels": {},
+        # Human used when kanban_escalate omits `target`. "" = the only configured route, else the
+        # call fails with "escalation needs a target".
+        "default_escalation_target": "",
     },
     # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.

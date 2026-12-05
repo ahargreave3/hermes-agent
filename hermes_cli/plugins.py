@@ -168,10 +168,15 @@ VALID_HOOKS: set[str] = {
     # model (registration order, last-writer-wins; file_path is read-only).
     "pre_transcription",
     # Kanban task observers (hermes_cli.kanban_db), fired AFTER the DB commit so a slow plugin never
-    # holds the SQLite write lock; returns ignored. claimed fires in the DISPATCHER right before
-    # spawn; completed/blocked fire in the WORKER (or whichever process drove it). Kwargs: task_id,
-    # board, assignee, run_id, profile_name; completed adds summary, blocked adds reason.
-    "kanban_task_claimed", "kanban_task_completed", "kanban_task_blocked",
+    # holds the SQLite write lock; claimed/blocked return values ignored. claimed fires in the
+    # DISPATCHER right before spawn; completed/blocked fire in the WORKER (or whichever process
+    # drove it). Kwargs: task_id, board, assignee, run_id, profile_name; completed adds summary,
+    # blocked adds reason. escalated fires in the process that escalated and its RETURN VALUE
+    # matters: a handler must return {"delivered": True, ...} (channel/ts) to count as delivery.
+    # Kwargs: task_id, board, title, assignee, question, target, platform, channel, requester,
+    # requester_platform, requester_channel, link, run_id. No delivery result => the card is
+    # recorded escalation_undeliverable and complete_task refuses to close it.
+    "kanban_task_claimed", "kanban_task_completed", "kanban_task_blocked", "kanban_task_escalated",
     # Kanban worker/mutation/tick observers; returns ignored; fire sites short-circuit on
     # has_hook(). Kwargs: task_id, profile_name, board, assignee, run_id plus, per hook:
     # worker_spawned (DISPATCHER, after PID persisted, inside the dispatch lock — stay fast):

@@ -207,7 +207,7 @@ def _profile_author() -> str:
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
-    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
+    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block", "escalate",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -1006,6 +1006,36 @@ def _cmd_block(args: argparse.Namespace) -> int:
         return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
 
 
+def _cmd_escalate(args: argparse.Namespace) -> int:
+    """Escalate one task to a human: notify their channel and park the card."""
+    from hermes_cli import kanban_db_escalation as esc
+
+    tid = args.task_id
+    question = _joined_words(args.question)
+    if not question:
+        return _err("a question is required — state the decision or answer that is pending")
+    with kbc.connect_closing() as conn:
+        try:
+            evidence = esc.escalate_task(
+                conn, tid, question=question, target=getattr(args, "target", None),
+                expected_run_id=_worker_run_id_for(tid),
+            )
+        except esc.EscalationUndeliverableError as exc:
+            return _err(
+                f"escalation undeliverable: {exc.reason}. {tid} stays parked blocked and "
+                f"kanban_complete refuses to close it until a notification is delivered."
+            )
+        landed = kb.get_task(conn, tid)
+        channel = (evidence.get("notification") or {}).get("channel") or "notification"
+        requester = evidence.get("requester") or "requesting agent"
+        print(
+            f"Escalated {tid} to {evidence.get('target')} via {channel}; "
+            f"{landed.status if landed else 'blocked'} — awaiting answer "
+            f"({requester} notified on the card)"
+        )
+        return 0
+
+
 def _cmd_schedule(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     author = _profile_author()
@@ -1348,6 +1378,7 @@ _HANDLERS = {
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
+    "escalate": _cmd_escalate,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,

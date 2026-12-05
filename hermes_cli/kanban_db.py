@@ -2582,6 +2582,24 @@ class LiveClaimError(ValueError):
         )
 
 
+class EscalationPendingError(ValueError):
+    """``complete_task`` refused: the card's newest escalation was never
+    delivered, so closing it would repeat the silent-drop bug this state exists
+    to prevent. Retry ``kanban_escalate`` once the channel is configured, or pass
+    ``force=True`` as an explicit operator override. A ``ValueError`` so tool
+    error handlers treat it as recoverable."""
+
+    def __init__(self, task_id: str, reason: Optional[str] = None):
+        self.task_id = task_id
+        self.reason = reason
+        detail = f" ({reason})" if reason else ""
+        super().__init__(
+            f"completion blocked: {task_id} has an undelivered escalation{detail}; "
+            "retry kanban_escalate after fixing the channel configuration "
+            "(kanban.escalation_channels) or pass force=True to override"
+        )
+
+
 def _claim_is_live(trow) -> bool:
     """True when a ``running`` task's claim still protects a run: the worker process
     it spawned exists (PID + start-time fingerprint). A claim whose worker is gone,
@@ -2626,6 +2644,7 @@ def complete_task(
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
+    _gate_undelivered_escalation(conn, task_id, force=force)
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
@@ -2765,6 +2784,35 @@ def _gate_empty_completion(
             },
         )
     raise EmptyCompletionError(task_id)
+
+
+def _gate_undelivered_escalation(
+    conn: sqlite3.Connection, task_id: str, *, force: bool,
+) -> None:
+    """Refuse to close a card whose newest escalation was never delivered.
+
+    ``force=True`` is the explicit operator override (same escape hatch as the
+    live-claim fence). The refusal is auditable: a
+    ``completion_blocked_escalation`` event lands before the raise, and the card
+    is untouched (the gate runs before the main write txn).
+    """
+    if force:
+        return
+    from hermes_cli.kanban_db_escalation import COMPLETION_BLOCKED_EVENT, pending_escalation
+
+    pending = pending_escalation(conn, task_id)
+    if pending is None:
+        return
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, COMPLETION_BLOCKED_EVENT,
+            {
+                "target": pending.get("target"),
+                "reason": pending.get("reason"),
+                "escalation_at": pending.get("at"),
+            },
+        )
+    raise EscalationPendingError(task_id, pending.get("reason"))
 
 
 def _stage_completion_artifacts(
