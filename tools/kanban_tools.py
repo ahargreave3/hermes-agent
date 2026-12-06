@@ -763,6 +763,17 @@ def _handle_complete(args: dict, **kw) -> str:
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
         task = kb.get_task(conn, tid)
         _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
+        # Verdict gate (t_f0d3d05e): on a review-lane run the completion IS the
+        # verdict that closes someone else's card, so a stub summary or missing
+        # verdict metadata is refused before anything is written. complete_task
+        # enforces the same rule; running it here is what gives the worker the
+        # actionable refusal text on the surface it actually calls.
+        try:
+            kb.review_verdict_gate(
+                conn, tid, summary=summary, metadata=metadata,
+                expected_run_id=_worker_run_id(tid))
+        except kb.ReviewVerdictError as verdict_err:
+            return tool_error("kanban_complete refused: " + str(verdict_err))
         try:
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
@@ -801,6 +812,13 @@ def _handle_complete(args: dict, **kw) -> str:
                 f"kanban_complete blocked: {empty_err}. Your task is still in-flight (no state "
                 f"change). Retry kanban_complete with a non-empty summary or result describing "
                 f"what was done.")
+        except kb.ReviewVerdictError as verdict_err:
+            # A review-lane run closes someone else's card: a stub summary or
+            # missing verdict metadata is a failed review, not a handoff. The
+            # gate runs before the write txn, so nothing changed and the run
+            # stays open for a corrected retry.
+            return tool_error(
+                "kanban_complete refused: " + str(verdict_err))
         task = kb.get_task(conn, tid)
         if not ok:
             # complete_task reports every refusal as bare False; a reopened or
@@ -1172,6 +1190,13 @@ def _handle_create(args: dict, **kw) -> str:
     model_override, provider_override = args.get("model"), args.get("provider")
     _check(model_override or not provider_override, "'provider' requires 'model' to be set as well")
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
+    # A forced skill the assignee profile cannot load must be refused HERE, not discovered by a
+    # worker that then dies rc=1 with an empty log. Resolved with the same loader the worker runs
+    # (skill_view under the assignee's HERMES_HOME) — see hermes_cli.kanban_skill_validation.
+    if skills:
+        from hermes_cli import kanban_skill_validation as ksv
+        problem = ksv.check_card_skills(str(assignee), skills)
+        _check(problem is None, problem or "")
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
         from agent.subagents.background import _current_origin_session_id

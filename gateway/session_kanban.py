@@ -305,9 +305,32 @@ def _run_worker_turns(agent, frame, history):
         return result
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        # Hand the reason to the log and the board: `last_output` is what the worker client prints
+        # at exit and what the dispatcher's crash sweep quotes into `last_failure_error`. A failure
+        # raised before the first model call (e.g. a skill this profile cannot load) used to leave
+        # both empty, so the operator saw rc=1 with no explanation.
+        last_output = _failure_output(exc)
         raise
     finally:
         _record_worker_result(context, code, last_output)
+
+
+def _failure_output(exc) -> str:
+    """Redacted, tail-cut text of a pre-turn failure for ``worker_result.last_output``."""
+    try:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_skill_validation import SKILL_UNAVAILABLE_MARKER
+        text = str(exc or '')
+        if not text.startswith(SKILL_UNAVAILABLE_MARKER):
+            if isinstance(exc, KanbanSkillsUnavailable):
+                # The class carries the operator-facing detail; the marker is what the board's
+                # diagnostics key on, so keep both.
+                text = f'{SKILL_UNAVAILABLE_MARKER}: {text}'
+            else:
+                text = f'{type(exc).__name__}: {text}' if text else type(exc).__name__
+        return kb.redact_review_value(text)[-500:]
+    except Exception:
+        return ''
 
 
 def record_start_failure(frame, exc):
@@ -439,7 +462,15 @@ def skills_unavailable_detail(context, missing, fallback_armed: bool | None = No
     lane refusing because the *dispatch host never armed the fallback* reads identically to a lane
     refusing because the skill is missing.
     """
-    profile = str(context.get('profile') or '')
+    profile = str(context.get('profile') or '').strip()
+    if not profile:
+        # A frame built before ``profile`` was carried still has to name the profile it refused on:
+        # the detail is useless if it says "not loadable on profile ''".
+        try:
+            from hermes_cli.kanban_skill_validation import profile_label_for_home
+            profile = profile_label_for_home()
+        except Exception:  # pragma: no cover — never let the diagnostic lose the refusal
+            profile = ''
     try:
         from agent.skill_commands import BUNDLED_LOAD_ERROR, bundled_skill_failure
     except Exception:  # pragma: no cover — never let the diagnostic lose the refusal
@@ -538,9 +569,20 @@ def _run_task_turns(agent, frame, history, context):
         # skill resolves from the install tree when the profile's copy was pruned (see
         # agent.skill_commands._load_bundled_skill_payload), so reaching this means the skill is
         # genuinely unloadable here — name it, name the profile, then refuse.
+        from hermes_cli.kanban_skill_validation import SKILL_UNAVAILABLE_MARKER
         detail = skills_unavailable_detail(context, missing, fallback_armed=bool(fallbacks))
-        _record_skills_unavailable(context, detail)
-        raise KanbanSkillsUnavailable(detail)
+        profile = str(context.get('profile') or '').strip()
+        if not profile:
+            from hermes_cli.kanban_skill_validation import profile_label_for_home
+            profile = profile_label_for_home()
+        # The marker is what the board diagnostics and the crash sweep key on; the per-profile hint
+        # is what the operator needs in order to fix it. Both ride in the one message the worker
+        # log, last_output and last_failure_error all quote.
+        message = (f"{SKILL_UNAVAILABLE_MARKER}: {detail} — the card requested it and a worker "
+                   f"must not run without it. Skills are per-profile; install it for '{profile}' "
+                   f"or remove it from the card's skills.")
+        _record_skills_unavailable(context, message)
+        raise KanbanSkillsUnavailable(message)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
