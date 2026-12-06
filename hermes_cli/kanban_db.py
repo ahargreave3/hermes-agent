@@ -2306,6 +2306,12 @@ def release_stale_claims(
     with ``consecutive_failures`` stuck at 0, so the breaker never trips.
     ``reclaim_task`` (operator path) deliberately resets the counter instead.
 
+    The one exception is an attempt its owner settled ``interrupted`` (its gateway generation
+    ended mid-turn) with no ``worker_lost`` record: that run books as ``interrupted`` and
+    charges nothing, because the card never ran to a verdict of its own. Those ids are also
+    exposed on ``release_stale_claims.last_interrupted`` so the dispatcher's tick line can
+    report them apart from ``reclaimed``.
+
     A host-local worker that is still alive gets its claim *extended* instead
     (a slow model can sit longer than the TTL inside one tool-free call, so no
     heartbeat) — unless ``last_heartbeat_at`` is older than
@@ -2326,6 +2332,7 @@ def release_stale_claims(
     """
     now = int(time.time())
     reclaimed = 0
+    interrupted_ids: list[str] = []
     host_prefix = _host_prefix()
     stale = conn.execute(
         "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
@@ -2334,7 +2341,13 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
+    from hermes_cli.kanban_owner_recovery import (
+        owner_attempt_interrupted, owner_lost_worker, owner_reclaim_blocked,
+        owner_reclaim_blocked_after_kill, reclaim_error,
+    )
+    from hermes_cli.kanban_db_dispatch import (
+        INFRA_RESTART_CAUSE, INFRA_RESTART_OUTCOME,
+    )
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -2365,6 +2378,12 @@ def release_stale_claims(
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
+            # The owner's own ledger says a gateway generation ended mid-attempt and recorded
+            # no lost managed worker: the card never got a verdict, so the run books as
+            # interrupted and charges no failure. A ``worker_lost`` record means the worker
+            # itself died, which stays a failure.
+            interrupted = (owner_attempt_interrupted(conn, row["id"])
+                           and not owner_lost_worker(conn, row["id"]))
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -2388,16 +2407,24 @@ def release_stale_claims(
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
                     "retry_status": retry_status,
+                    **({"cause": INFRA_RESTART_CAUSE, "interrupted": True, "infrastructure": True}
+                       if interrupted else {}),
                 },
+                outcome=INFRA_RESTART_OUTCOME if interrupted else "reclaimed",
             )
             reclaimed += 1
+            if interrupted:
+                interrupted_ids.append(row["id"])
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
+        # An interruption is the host's, not the card's: it stamps the error and charges nothing.
         _record_task_failure(
             conn, row["id"], error,
-            outcome="reclaimed", failure_limit=failure_limit,
+            outcome=INFRA_RESTART_OUTCOME if interrupted else "reclaimed",
+            failure_limit=failure_limit,
             release_claim=False, end_run=False,
+            infrastructure=interrupted,
             event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
             board=get_current_board(),
         )
@@ -2408,19 +2435,27 @@ def release_stale_claims(
                 assignee=row["assignee"], run_id=run_id, worker_pid=_opt_int(row["worker_pid"]),
                 heartbeat_stale=bool(heartbeat_stale), retry_status=retry_status,
             )
+    # Side channel (public return stays the int it always was): the dispatcher reads this to
+    # report host interruptions apart from reclaims in its one-line tick summary.
+    release_stale_claims.last_interrupted = interrupted_ids  # type: ignore[attr-defined]
     return reclaimed
 
 
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
+    outcome: str = "reclaimed",
 ) -> Optional[int]:
-    """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event
-    (payload merged with the termination report). Caller holds the txn."""
+    """Close the active run as ``outcome`` (default ``reclaimed``) and emit the matching event
+    (payload merged with the termination report). Caller holds the txn.
+
+    ``outcome='interrupted'`` books a reclaim the HOST caused (its gateway generation went
+    away mid-attempt) as the host's event, not as a claim the card let expire.
+    """
     run_id = _end_run(
-        conn, task_id, outcome="reclaimed", status="reclaimed", error=error, metadata=termination,
+        conn, task_id, outcome=outcome, status=outcome, error=error, metadata=termination,
     )
     payload.update(termination)
-    _append_event(conn, task_id, "reclaimed", payload, run_id=run_id)
+    _append_event(conn, task_id, outcome, payload, run_id=run_id)
     return run_id
 
 

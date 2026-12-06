@@ -32,15 +32,25 @@ CAUSE_SKILL_UNAVAILABLE = "skill_unavailable"
 CAUSE_PROVIDER_AUTH = "provider_auth"
 CAUSE_WORKSPACE_RESOLUTION = "workspace_resolution"
 CAUSE_MODEL_CALL_EMPTY = "model_call_empty"
+# The HOST ended the attempt (its gateway generation went away mid-turn). The card did
+# nothing wrong, so this cause never spends its failure budget — see
+# ``kanban_db_dispatch.INFRA_RESTART_OUTCOME``.
+CAUSE_INFRA_RESTART = "infra_restart"
 CAUSE_UNKNOWN = "unknown"
 
 BLOCK_CAUSES = (
+    CAUSE_INFRA_RESTART,
     CAUSE_SKILL_UNAVAILABLE,
     CAUSE_PROVIDER_AUTH,
     CAUSE_WORKSPACE_RESOLUTION,
     CAUSE_MODEL_CALL_EMPTY,
     CAUSE_UNKNOWN,
 )
+
+# What unblocks a card the host kept interrupting. It is the same sentence the dispatcher
+# persists on the block record, because the reader's next action does not depend on which
+# layer wrote it: nothing is broken, so there is nothing to fix.
+INFRA_RESTART_RESOLUTION = "unblock and let it run; no code change needed"
 
 NO_RESOLUTION = "no resolution recorded"
 
@@ -109,6 +119,17 @@ def _rule_matches_text(pattern: re.Pattern[str], text: str) -> bool:
 _FailureRule = tuple[str, "re.Pattern[str]", str, str]
 
 _FAILURE_RULES: tuple[_FailureRule, ...] = (
+    (
+        # First: a restart's stored error quotes the killed worker's own output, so any
+        # signature below may ALSO match inside it. The host event is the fact; the quoted
+        # text is noise. It outranks every worker-side cause.
+        CAUSE_INFRA_RESTART,
+        re.compile(r"owner admission settled interrupted|host gateway (?:generation )?ended"
+                   r"|cause=infra_restart", re.I),
+        "the host gateway was restarted while this attempt was running, so the turn was cut "
+        "short and the card was charged nothing: {detail}",
+        INFRA_RESTART_RESOLUTION,
+    ),
     (
         CAUSE_SKILL_UNAVAILABLE,
         re.compile(r"kanban_?skills?_?unavailable|kanban_skills_unavailable"
