@@ -7,7 +7,7 @@ import re
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Iterable, Mapping, Optional
 
 from hermes_constants import display_hermes_home
 from agent.prompt_cache_boundary import register_stable_prefix
@@ -159,8 +159,14 @@ def _resolve_skill_commands_project() -> Optional[str]:
     return str(root) if root is not None else None
 
 
-def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tuple[dict[str, Any], Path | None, str] | None:
-    """Load a skill by name/path and return (loaded_payload, skill_dir, display_name)."""
+def _load_skill_payload(
+    skill_identifier: str, task_id: str | None = None, roots_override: list[tuple[int, Path]] | None = None,
+) -> tuple[dict[str, Any], Path | None, str] | None:
+    """Load a skill by name/path and return (loaded_payload, skill_dir, display_name).
+
+    *roots_override* replaces the search roots for this one lookup (the bundled-tree fallback
+    below); every other gate — platform, environment, disabled — still applies.
+    """
     if _skills_off():
         return None
     raw_identifier = (skill_identifier or "").strip()
@@ -170,7 +176,8 @@ def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tu
         from tools.skills_tool import _skills_dir, skill_view
         from agent.skill_utils import normalize_skill_lookup_name
         normalized = normalize_skill_lookup_name(raw_identifier)
-        loaded_skill = json.loads(skill_view(normalized, task_id=task_id, preprocess=False))
+        loaded_skill = json.loads(skill_view(normalized, task_id=task_id, preprocess=False,
+                                             roots_override=roots_override))
     except Exception:
         return None
     if not loaded_skill.get("success"):
@@ -187,6 +194,31 @@ def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tu
         except Exception:
             skill_dir = None
     return loaded_skill, skill_dir, str(loaded_skill.get("name") or normalized)
+
+
+def _load_bundled_skill_payload(skill_identifier: str, task_id: str | None = None) -> tuple[dict[str, Any], Path | None, str] | None:
+    """Load a skill the INSTALL tree ships when the profile's own tree cannot serve it.
+
+    A bundled skill is install-tree truth, not a profile fact: the Curator prunes bundled copies
+    from a profile's library (it pruned ``sdlc-review`` everywhere), and a lane the gateway
+    force-loads must not die of that prune. Only names this install actually bundles resolve
+    here — an unknown name stays missing, so the fail-closed preload keeps its teeth. The
+    profile copy still wins: this is only ever the second attempt.
+    """
+    if _skills_off():
+        return None
+    try:
+        from agent.skill_utils import TIER_EXTERNAL, normalize_skill_lookup_name
+        from tools.skills_sync import _discover_bundled_skills, _get_bundled_dir
+        name = normalize_skill_lookup_name((skill_identifier or "").strip())
+        if not name:
+            return None
+        bundled_dir = _get_bundled_dir()
+        if name not in {skill_name for skill_name, _src in _discover_bundled_skills(bundled_dir)}:
+            return None
+    except Exception:
+        return None
+    return _load_skill_payload(name, task_id=task_id, roots_override=[(TIER_EXTERNAL, bundled_dir)])
 
 
 def ambiguous_skill_label(identifier: str, payload: dict) -> Optional[str]:
@@ -858,6 +890,7 @@ def _load_skill_blocks(
 
 def build_preloaded_skills_prompt(
     skill_identifiers: list[str], task_id: str | None = None, excluded_loaded_names: set[str] | None = None,
+    bundled_fallback: Iterable[str] = (),
 ) -> tuple[str, list[str], list[str]]:
     """Load skills for session-wide CLI/TUI preloading; returns (prompt_text,
     loaded_skill_names, missing_identifiers). Disabled skills count as missing:
@@ -869,16 +902,30 @@ def build_preloaded_skills_prompt(
     Disabled skills are treated the same as missing ones: this loads via a raw identifier straight into
     ``_load_skill_payload``, bypassing ``get_skill_commands()``'s scan-time disabled filter — mirrors the
     bundle-invocation gate (#59156).
+
+    *bundled_fallback* names identifiers that may also resolve from the install tree when the
+    profile's own library cannot serve them — the Kanban review lane's forced skill, which the
+    Curator may have pruned from the profile. An operator-disabled name never falls back: an
+    explicit disable outranks the bundled copy and stays a missing skill.
     """
     if _skills_off():
         return "", [], list(skill_identifiers)
+    disabled = _disabled_skill_names()
+    fallback = {str(name).strip() for name in bundled_fallback if str(name or "").strip()}
+
+    def _load(identifier: str):
+        loaded = _load_skill_payload(identifier, task_id=task_id)
+        if loaded is None and identifier in fallback and identifier not in disabled:
+            loaded = _load_bundled_skill_payload(identifier, task_id=task_id)
+        return loaded
+
     loaded_names, missing, _disabled, prompt_parts = _load_skill_blocks(
         [(raw or "").strip() for raw in skill_identifiers],
-        lambda identifier: _load_skill_payload(identifier, task_id=task_id),
+        _load,
         lambda name: (f'[IMPORTANT: The user launched this CLI session with the "{name}" skill '
                       "preloaded. Treat its instructions as active guidance for the duration of this "
                       "session unless the user overrides them.]"),
-        task_id, missing_label=_missing_skill_label, disabled_names=_disabled_skill_names(),
+        task_id, missing_label=_missing_skill_label, disabled_names=disabled,
         disabled_as_missing=True, already_loaded=excluded_loaded_names,
     )
     return "\n\n".join(prompt_parts), loaded_names, missing
