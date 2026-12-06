@@ -471,6 +471,78 @@ def _print_section(title: str, lines) -> None:
         print(line)
 
 
+def _event_payload(event) -> dict:
+    """A ``task_events.payload`` row as a dict ({} when absent/unparseable)."""
+    raw = getattr(event, "payload", None)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _block_event_context(events) -> tuple[Optional[str], Optional[dict]]:
+    """``(last block reason, escalation evidence)`` for a card's events.
+
+    Legacy cards persisted no block record on ``tasks``: the reason lives on the
+    ``blocked``/``gave_up`` event and an escalation's question on ``escalated``.
+    Reading them is what lets a card parked before the record existed still render
+    "Blocked because" / "To unblock" instead of an empty row.
+    """
+    last_reason: Optional[str] = None
+    escalation: Optional[dict] = None
+    for event in events or ():
+        kind = getattr(event, "kind", "")
+        if kind not in ("blocked", "block_loop_detected", "gave_up", "escalated"):
+            continue
+        payload = _event_payload(event)
+        if payload.get("reason"):
+            last_reason = str(payload["reason"])
+        if payload.get("question"):
+            escalation = payload
+    return last_reason, escalation
+
+
+def _print_block_record(task, events) -> None:
+    """The two lines a blocked card must answer: what stopped it, what unblocks it."""
+    from hermes_cli import kanban_block_cause as kbc_block
+
+    last_reason, escalation = _block_event_context(events)
+    # A card parked before the record existed stored only the dispatcher CATEGORY
+    # ("Agent crash", "managed worker lost"). Read its worker log here — at render
+    # time, once — so the reader gets the classified cause without opening a file.
+    log_tail = ""
+    if not (task.block_reason or task.block_resolution) and task.last_failure_error:
+        try:
+            log_tail = kb.read_worker_log(task.id, tail_bytes=4000) or ""
+        except OSError:
+            log_tail = ""
+    view = kbc_block.block_view(
+        task_id=task.id, block_cause=task.block_cause, block_reason=task.block_reason,
+        block_resolution=task.block_resolution, block_kind=task.block_kind,
+        error_text=task.last_failure_error, log_tail=log_tail, assignee=task.assignee,
+        last_block_reason=last_reason, escalation=escalation,
+    )
+    error = (task.last_failure_error or "").lower()
+    if view.cause == kbc_block.CAUSE_UNKNOWN and "managed worker" in error:
+        profile_tail = kbd._managed_worker_log_tail(task.assignee)
+        if profile_tail:
+            view = kbc_block.block_view(
+                task_id=task.id, block_cause=task.block_cause, block_reason=task.block_reason,
+                block_resolution=task.block_resolution, block_kind=task.block_kind,
+                error_text=task.last_failure_error,
+                log_tail="\n".join(part for part in (log_tail, profile_tail) if part),
+                assignee=task.assignee, last_block_reason=last_reason, escalation=escalation,
+            )
+    print()
+    print(f"  Blocked because: {view.reason}")
+    print(f"  To unblock:      {view.resolution}")
+    if view.cause and view.cause != kbc_block.CAUSE_UNKNOWN:
+        print(f"  cause:           {view.cause}")
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     rsk, rc = _run_state_kwargs(args, "show")
     if rc:
@@ -526,6 +598,11 @@ def _cmd_show(args: argparse.Namespace) -> int:
         else:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
+
+    # A blocked card leads with what stopped it and what unblocks it, before the
+    # diagnostics/log detail: the reader's first question is "what do I do next".
+    if task.status == "blocked":
+        _print_block_record(task, events)
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
     from hermes_cli import kanban_diagnostics as kd
@@ -982,6 +1059,7 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
 def _cmd_block(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     kind = getattr(args, "kind", None)
+    resolution = _stripped_or_none(getattr(args, "resolution", None))
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
@@ -999,10 +1077,13 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
                            else "orchestration attention needed")
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
+            if resolution:
+                return f"Blocked {tid}{suffix}\n  To unblock: {resolution}"
             return f"Blocked {tid}{suffix}"
 
         op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
+            conn, tid, reason=reason, kind=kind, resolution=resolution,
+            expected_run_id=_worker_run_id_for(tid)))
         return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
 
 

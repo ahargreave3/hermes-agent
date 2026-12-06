@@ -185,9 +185,16 @@ KANBAN_BLOCK_SCHEMA = _schema(
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
         "reason": _prop("string", (
-                "What you need answered or what stopped you, in one or "
-                "two sentences. Don't paste the whole conversation; the "
-                "human has the board and can ask follow-ups via comments."
+                "One sentence: what stopped the work. Don't paste the whole "
+                "conversation; the human has the board and can ask follow-ups via "
+                "comments. Deeper context belongs in a kanban_comment."
+        )),
+        "resolution": _prop("string", (
+                "One sentence: the EXACT action that unblocks this card, and whose "
+                "it is (e.g. 'Andrew approves the restart, then unblock this card'). "
+                "Rendered as 'To unblock' under the reason. Required for "
+                "'needs_input' and 'capability' — a card nobody can action is the bug "
+                "this field exists to prevent."
         )),
         "kind": {
             "type": "string",

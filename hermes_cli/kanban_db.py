@@ -31,6 +31,7 @@ from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import project_from_source_task
+from hermes_cli.kanban_block_cause import BLOCK_CAUSES
 from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -109,6 +110,8 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
+# ``BLOCK_CAUSES`` (the ``tasks.block_cause`` enum) lives with its classifier in
+# ``hermes_cli.kanban_block_cause`` and is imported at module top.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
@@ -638,6 +641,13 @@ class Task:
     # VALID_BLOCK_KINDS or None (legacy); kept across unblock so a same-kind re-block reads as a loop.
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
+    # The block RECORD: what stopped it and what unblocks it, in one sentence each.
+    # ``block_cause`` is one of ``kanban_block_cause.BLOCK_CAUSES`` (NULL = legacy
+    # block, classified at render time); ``block_resolution`` is NULL on cards
+    # parked before the record existed (rendered as "no resolution recorded").
+    block_cause: Optional[str] = None
+    block_reason: Optional[str] = None
+    block_resolution: Optional[str] = None
     completion_contract: Optional[str] = None
 
     @classmethod
@@ -675,6 +685,7 @@ _TASK_OPTIONAL_COLUMNS = (
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
     "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+    "block_cause", "block_reason", "block_resolution",
 )
 
 
@@ -875,7 +886,18 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- What stopped it, as data rather than prose: one of
+    -- ``kanban_block_cause.BLOCK_CAUSES``. NULL on cards parked before the record
+    -- existed (rendered by classifying the stored failure error).
+    block_cause          TEXT,
+    -- One sentence: what stopped the card. Written by ``block_task`` (worker,
+    -- dispatcher breaker, escalation) so the board never shows a category
+    -- ("Agent crash") where a cause was knowable.
+    block_reason         TEXT,
+    -- One sentence: the exact action that unblocks it, and whose it is. NULL on
+    -- legacy blocks — rendered as "no resolution recorded", never an empty row.
+    block_resolution     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -3132,6 +3154,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    resolution: Optional[str] = None, cause: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3139,6 +3162,13 @@ def block_task(
     promote it into a context-free respawn. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any
     transition.
+
+    ``reason`` is the one-sentence cause and ``resolution`` the one-sentence
+    action that unblocks it (``cause`` is a ``kanban_block_cause.BLOCK_CAUSES``
+    enum value). All three are persisted on ``tasks`` and render as "Blocked
+    because" / "To unblock" — a card that states only a category ("Agent crash")
+    gives its reader nothing to act on. Legacy NULLs stay NULL: the renderer
+    classifies the stored failure instead of printing an empty row.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
@@ -3149,6 +3179,8 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    if cause is not None and cause not in BLOCK_CAUSES:
+        raise ValueError(f"block cause must be one of {sorted(BLOCK_CAUSES)} or None")
     with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
@@ -3166,15 +3198,19 @@ def block_task(
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
             classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
+                "UPDATE tasks SET block_kind = ?, block_recurrences = 1, "
+                "block_cause = COALESCE(?, block_cause), "
+                "block_reason = COALESCE(?, block_reason), "
+                "block_resolution = COALESCE(?, block_resolution) "
                 "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
                 "AND current_run_id IS NULL",
-                (kind, task_id),
+                (kind, cause, reason, resolution, task_id),
             ).rowcount
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
+                "kind": kind, "reason": reason, "resolution": resolution, "cause": cause,
+                "classified_in_place": True,
             })
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
@@ -3190,6 +3226,7 @@ def block_task(
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+            resolution=resolution, cause=cause,
         )
         if rekind_reason:
             payload["requested_kind"] = requested_kind
@@ -3200,11 +3237,14 @@ def block_task(
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
+                       block_cause   = ?,
+                       block_reason  = ?,
+                       block_resolution = ?,
                        {set_sql}
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """
-        params = (*params, task_id)
+        params = (cause, reason, resolution, *params, task_id)
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
@@ -3222,6 +3262,7 @@ def block_task(
 def _route_block(
     kind: Optional[str], reason: Optional[str], source_status: str, *,
     prev_kind: Optional[str], prev_recurrences: int,
+    resolution: Optional[str] = None, cause: Optional[str] = None,
 ) -> tuple[str, str, str, tuple, dict]:
     """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
 
@@ -3236,12 +3277,13 @@ def _route_block(
     (un-typed None compares equal to a prior un-typed block). At
     ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
     """
-    payload = {"reason": reason, "kind": kind, "source_status": source_status}
+    record = {"reason": reason, "resolution": resolution, "cause": cause}
+    payload = {**record, "kind": kind, "source_status": source_status}
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
     recurrences = prev_recurrences + 1 if prev_kind == kind else 1
     set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
-    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
+    payload = {**record, "kind": kind, "recurrences": recurrences, "source_status": source_status}
     if recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT
         return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload

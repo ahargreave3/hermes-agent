@@ -411,6 +411,22 @@ hermes kanban unblock  t_abc t_def
 hermes kanban block    t_abc "need input" --ids t_def t_hij
 ```
 
+### What a blocked card tells you
+
+Every blocked card answers two questions, and `show` prints them under
+**`Blocked because:`** and **`To unblock:`**. `--resolution` is the one sentence
+naming the exact action that unblocks the card *and whose it is* ("Andrew
+approves the restart, then unblock"); it is required for `needs_input` and
+`capability` blocks, where a card nobody can action is a dead end. A `dependency`
+wait derives its resolution from the parent card.
+
+The dispatcher classifies a failed attempt before it parks the card: it reads the
+attempt's worker-log tail (and, for a managed-worker loss, the profile's
+`logs/managed-worker.log`) for a known cause — `skill_unavailable`,
+`provider_auth`, `workspace_resolution`, `model_call_empty` — and stores that
+enum as `block_cause` alongside the reason and resolution. Cards blocked before
+this record existed render as "no resolution recorded" rather than an empty row.
+
 :::note Where an unblocked task lands
 `unblock` restores the safe source phase: **`review`** for reviewer-origin work
 whose parents are complete, **`ready`** for implementation work whose parents
@@ -994,7 +1010,7 @@ hermes kanban comment <id> "<text>" [--author NAME]
 
 # Bulk verbs — accept multiple ids:
 hermes kanban complete <id>... [--result "..."] [--force]
-hermes kanban block <id> "<reason>" [--ids <id>...]
+hermes kanban block <id> "<reason>" [--resolution "<next action>"] [--ids <id>...]
 hermes kanban unblock <id>...
 hermes kanban archive <id>...
 
