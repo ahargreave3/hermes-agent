@@ -7,7 +7,7 @@ import re
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 
 from hermes_constants import display_hermes_home
 from agent.prompt_cache_boundary import register_stable_prefix
@@ -74,6 +74,59 @@ def _skills_off() -> bool:
     from agent.safe_worker_policy import safe_worker_enabled
     from tools.context import host_feature_enabled
     return safe_worker_enabled() or not host_feature_enabled("skills")
+
+
+def _skills_off_reason() -> str:
+    """WHY :func:`_skills_off` is True, in operator words — a refusal that says only "skills are
+    off" sends the next person looking for a missing file instead of a scope setting."""
+    try:
+        from agent.safe_worker_policy import safe_worker_enabled
+        if safe_worker_enabled():
+            return "safe worker policy is active for this session"
+    except Exception:  # pragma: no cover — the policy probe must not mask the real reason
+        pass
+    try:
+        from tools.context import host_feature_refusal
+        return host_feature_refusal("skills", "the skills preload") or 'the "skills" host feature is off'
+    except Exception:  # pragma: no cover
+        return 'the "skills" host feature is off'
+
+
+# ── install-tree (bundled) fallback outcomes ────────────────────────────────────────────────────
+# A fail-closed refusal that says "not loadable" is only honest if the loader knows WHY. These
+# outcomes keep two very different facts apart: the install does not ship the name (nothing to
+# fix) versus the install tree raised while we looked or read (something to fix, with the error).
+BUNDLED_NOT_BUNDLED = "not-bundled"
+BUNDLED_LOAD_ERROR = "load-error"
+
+_BUNDLED_FALLBACK_FAILURES: dict[str, dict[str, str]] = {}
+
+
+def _note_bundled_failure(name: str, outcome: str, detail: str) -> None:
+    if not name:
+        return
+    _BUNDLED_FALLBACK_FAILURES[name] = {"outcome": outcome, "detail": detail}
+
+
+def bundled_skill_failure(skill_identifier: str) -> dict[str, str] | None:
+    """The recorded install-tree outcome for *skill_identifier*, or None when it never fell back.
+
+    ``{'outcome': 'not-bundled'|'load-error', 'detail': <measured reason>}``. Read by
+    ``gateway.session_kanban.skills_unavailable_detail`` so the refusal carries the cause that
+    ``_load_bundled_skill_payload`` used to swallow.
+    """
+    raw = (skill_identifier or "").strip()
+    try:
+        from agent.skill_utils import normalize_skill_lookup_name
+        raw = normalize_skill_lookup_name(raw) or raw
+    except Exception:
+        pass
+    return _BUNDLED_FALLBACK_FAILURES.get(raw) or _BUNDLED_FALLBACK_FAILURES.get((skill_identifier or "").strip())
+
+
+def clear_bundled_skill_failures() -> None:
+    """Forget recorded install-tree outcomes (tests, and any caller re-probing a name)."""
+    _BUNDLED_FALLBACK_FAILURES.clear()
 
 
 def slugify_skill_name(name: str) -> str:
@@ -161,14 +214,24 @@ def _resolve_skill_commands_project() -> Optional[str]:
 
 def _load_skill_payload(
     skill_identifier: str, task_id: str | None = None, roots_override: list[tuple[int, Path]] | None = None,
+    *, failure_sink: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], Path | None, str] | None:
     """Load a skill by name/path and return (loaded_payload, skill_dir, display_name).
 
     *roots_override* replaces the search roots for this one lookup (the bundled-tree fallback
     below); every other gate — platform, environment, disabled — still applies.
+
+    *failure_sink* receives the REASON this returned None. A caller that must explain a refusal
+    (the Kanban review lane) owns the wording; a silent ``None`` here would make "not found" and
+    "raised" indistinguishable.
     """
-    if _skills_off():
+    def _give_up(reason: str):
+        if failure_sink is not None:
+            failure_sink(reason)
         return None
+
+    if _skills_off():
+        return _give_up(f'skills are unavailable in this process ({_skills_off_reason()})')
     raw_identifier = (skill_identifier or "").strip()
     if not raw_identifier:
         return None
@@ -178,10 +241,11 @@ def _load_skill_payload(
         normalized = normalize_skill_lookup_name(raw_identifier)
         loaded_skill = json.loads(skill_view(normalized, task_id=task_id, preprocess=False,
                                              roots_override=roots_override))
-    except Exception:
-        return None
+    except Exception as exc:
+        logger.warning("skill load raised for '%s': %s", raw_identifier, exc, exc_info=True)
+        return _give_up(f'{type(exc).__name__}: {exc}')
     if not loaded_skill.get("success"):
-        return None
+        return _give_up(str(loaded_skill.get("error") or "skill_view reported failure"))
     skill_path = str(loaded_skill.get("path") or "")
     skill_dir = None
     # Prefer the absolute skill_dir from skill_view() (correct for external
@@ -206,19 +270,44 @@ def _load_bundled_skill_payload(skill_identifier: str, task_id: str | None = Non
     profile copy still wins: this is only ever the second attempt.
     """
     if _skills_off():
+        reason = _skills_off_reason()
+        _note_bundled_failure((skill_identifier or "").strip(), BUNDLED_LOAD_ERROR,
+                              f"skills are unavailable in this process ({reason})")
+        logger.warning("bundled skill fallback for '%s' skipped: %s", skill_identifier, reason)
         return None
+    raw_identifier = (skill_identifier or "").strip()
     try:
         from agent.skill_utils import TIER_EXTERNAL, normalize_skill_lookup_name
         from tools.skills_sync import _discover_bundled_skills, _get_bundled_dir
-        name = normalize_skill_lookup_name((skill_identifier or "").strip())
+        name = normalize_skill_lookup_name(raw_identifier)
         if not name:
             return None
         bundled_dir = _get_bundled_dir()
-        if name not in {skill_name for skill_name, _src in _discover_bundled_skills(bundled_dir)}:
-            return None
-    except Exception:
+    except Exception as exc:
+        _note_bundled_failure(raw_identifier, BUNDLED_LOAD_ERROR, f"{type(exc).__name__}: {exc}")
+        logger.warning("bundled skill fallback could not resolve the install tree for '%s': %s",
+                       raw_identifier, exc, exc_info=True)
         return None
-    return _load_skill_payload(name, task_id=task_id, roots_override=[(TIER_EXTERNAL, bundled_dir)])
+    try:
+        bundled_names = {skill_name for skill_name, _src in _discover_bundled_skills(bundled_dir)}
+    except Exception as exc:
+        _note_bundled_failure(name, BUNDLED_LOAD_ERROR,
+                              f"discovering {bundled_dir}: {type(exc).__name__}: {exc}")
+        logger.warning("bundled skill fallback could not list %s while resolving '%s': %s",
+                       bundled_dir, name, exc, exc_info=True)
+        return None
+    if name not in bundled_names:
+        _note_bundled_failure(name, BUNDLED_NOT_BUNDLED, f"not present under {bundled_dir}")
+        return None
+    reasons: list[str] = []
+    payload = _load_skill_payload(name, task_id=task_id, roots_override=[(TIER_EXTERNAL, bundled_dir)],
+                                  failure_sink=reasons.append)
+    if payload is None:
+        detail = reasons[0] if reasons else f"unreadable under {bundled_dir}"
+        _note_bundled_failure(name, BUNDLED_LOAD_ERROR, detail)
+        logger.warning("bundled skill '%s' is present under %s but could not be loaded: %s",
+                       name, bundled_dir, detail)
+    return payload
 
 
 def ambiguous_skill_label(identifier: str, payload: dict) -> Optional[str]:
@@ -909,6 +998,11 @@ def build_preloaded_skills_prompt(
     explicit disable outranks the bundled copy and stays a missing skill.
     """
     if _skills_off():
+        reason = _skills_off_reason()
+        logger.warning("skills preload refused for %s: %s", list(skill_identifiers), reason)
+        for identifier in skill_identifiers:
+            _note_bundled_failure((identifier or "").strip(), BUNDLED_LOAD_ERROR,
+                                  f"skills are unavailable in this process ({reason})")
         return "", [], list(skill_identifiers)
     disabled = _disabled_skill_names()
     fallback = {str(name).strip() for name in bundled_fallback if str(name or "").strip()}
