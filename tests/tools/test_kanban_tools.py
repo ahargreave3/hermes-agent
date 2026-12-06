@@ -197,6 +197,59 @@ def test_complete_happy_path(worker_env):
         conn.close()
 
 
+def test_complete_metadata_survives_the_handler(worker_env):
+    """Probe the card asks for: a non-empty metadata dict must reach the run row."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    out = json.loads(kt._handle_complete({
+        "summary": "probe: metadata must survive the tool call",
+        "metadata": {"probe": 1, "tests_run": 14, "commit": "0123456789abcdef0123456789abcdef01234567"},
+    }))
+    assert out.get("ok") is True, out
+    conn = kbc.connect()
+    try:
+        run = kb.latest_run(conn, worker_env)
+    finally:
+        conn.close()
+    assert run is not None
+    run_meta = run.metadata or {}
+    assert run_meta["probe"] == 1
+    assert run_meta["tests_run"] == 14
+    assert run_meta["commit"] == "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_kanban_complete_metadata_is_served_as_an_open_object():
+    """The served schema must SAY the metadata dict is free-form.
+
+    JSON Schema defaults ``additionalProperties`` to true, but a strict tool-call
+    decoder reads ``properties: {}`` as a closed object and emits exactly ``{}``
+    for it, so the model cannot send a key at all. That is how reviewer verdicts
+    arrived at ``_handle_complete`` as ``metadata={}`` and the review-verdict gate
+    refused every close (card t_15737623). Same declaration as
+    ``kanban_request_review``, which was never affected.
+    """
+    from tools import kanban_tools_schemas as kts
+    from tools.schema_sanitizer import sanitize_tool_schemas
+
+    raw = kts.KANBAN_COMPLETE_SCHEMA["parameters"]["properties"]["metadata"]
+    assert raw["type"] == "object"
+    assert raw.get("additionalProperties") is True
+
+    served = sanitize_tool_schemas(
+        [{"type": "function", "function": kts.KANBAN_COMPLETE_SCHEMA}])[0]["function"]["parameters"]
+    served_meta = served["properties"]["metadata"]
+    assert served_meta["properties"] == {}
+    assert served_meta["additionalProperties"] is True
+
+    # The sibling handoff tool keeps its open dict too (no regression either way).
+    sibling = sanitize_tool_schemas(
+        [{"type": "function", "function": kts.KANBAN_REQUEST_REVIEW_SCHEMA}]
+    )[0]["function"]["parameters"]["properties"]["metadata"]
+    assert sibling["additionalProperties"] is True
+
+
 def test_complete_retry_with_empty_created_cards_succeeds(worker_env):
     """After a phantom rejection, retrying kanban_complete with
     created_cards=[] (the documented escape hatch) must complete the

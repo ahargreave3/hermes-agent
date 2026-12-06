@@ -619,7 +619,18 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                         "type": "object",
                         "properties": {
                             "name": {"type": "string", "description": "Exact tool name to invoke."},
-                            "arguments": {"type": "object", "description": "Arguments matching the tool schema."},
+                            "arguments": {
+                                "type": "object",
+                                # Free-form on purpose: the keys are the target
+                                # tool's own parameters. Declared explicit because
+                                # this bridge schema is built AFTER
+                                # schema_sanitizer runs, and a strict decoder reads
+                                # a bare object as CLOSED and emits {} (card
+                                # t_15737623 — the same loss kanban_complete
+                                # metadata suffered).
+                                "additionalProperties": True,
+                                "description": "Arguments matching the tool schema.",
+                            },
                         },
                         "required": ["name", "arguments"],
                     },

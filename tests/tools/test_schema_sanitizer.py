@@ -22,7 +22,8 @@ def _tool(name: str, parameters: dict) -> dict:
 def test_object_without_properties_gets_empty_properties():
     tools = [_tool("t", {"type": "object"})]
     out = sanitize_tool_schemas(tools)
-    assert out[0]["function"]["parameters"] == {"type": "object", "properties": {}, "required": []}
+    assert out[0]["function"]["parameters"] == {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": True}
 
 
 def test_nested_object_without_properties_gets_empty_properties():
@@ -39,6 +40,45 @@ def test_nested_object_without_properties_gets_empty_properties():
     assert args["type"] == "object"
     assert args["properties"] == {}
     assert args["description"] == "free-form"
+
+
+def test_free_form_object_is_served_open():
+    """A free-form object must be SERVED as explicitly open.
+
+    JSON Schema defaults ``additionalProperties`` to true, but a strict tool-call
+    decoder reads ``properties: {}`` as a closed object and emits exactly ``{}``
+    for it — the model cannot send a key at all. That is how every reviewer
+    ``kanban_complete(metadata={...})`` arrived at the handler as ``{}`` on the
+    OpenRouter/Wafer deepseek route (card t_15737623): the payload was dropped in
+    decoding, not in the handler.
+    """
+    tools = [_tool("t", {
+        "type": "object",
+        "properties": {"metadata": {"type": "object", "description": "free-form"}},
+    })]
+    out = sanitize_tool_schemas(tools)
+    metadata = out[0]["function"]["parameters"]["properties"]["metadata"]
+    assert metadata["properties"] == {}
+    assert metadata["additionalProperties"] is True
+
+
+def test_object_with_declared_properties_gets_no_additional_properties():
+    """Only free-form objects are touched: a schema that enumerates its keys keeps
+    its exact served shape, so a deliberately closed or enumerated object is not
+    silently widened."""
+    tools = [_tool("t", {
+        "type": "object",
+        "properties": {
+            "meta": {"type": "object", "properties": {"k": {"type": "string"}}},
+            "closed": {"type": "object", "properties": {}, "additionalProperties": False},
+            "typed_map": {"type": "object", "additionalProperties": {"type": "string"}},
+        },
+    })]
+    out = sanitize_tool_schemas(tools)
+    props = out[0]["function"]["parameters"]["properties"]
+    assert "additionalProperties" not in props["meta"]
+    assert props["closed"]["additionalProperties"] is False
+    assert props["typed_map"]["additionalProperties"] == {"type": "string"}
 
 
 def test_bare_string_object_value_replaced_with_schema_dict():
@@ -129,20 +169,23 @@ def test_anyof_nested_objects_sanitized():
     })]
     out = sanitize_tool_schemas(tools)
     variants = out[0]["function"]["parameters"]["properties"]["opt"]["anyOf"]
-    assert variants[0] == {"type": "object", "properties": {}, "required": []}
+    assert variants[0] == {"type": "object", "properties": {}, "required": [],
+                           "additionalProperties": True}
     assert variants[1] == {"type": "string"}
 
 
 def test_missing_parameters_gets_default_object_schema():
     tools = [{"type": "function", "function": {"name": "t"}}]
     out = sanitize_tool_schemas(tools)
-    assert out[0]["function"]["parameters"] == {"type": "object", "properties": {}, "required": []}
+    assert out[0]["function"]["parameters"] == {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": True}
 
 
 def test_non_dict_parameters_gets_default_object_schema():
     tools = [_tool("t", "object")]  # pathological
     out = sanitize_tool_schemas(tools)
-    assert out[0]["function"]["parameters"] == {"type": "object", "properties": {}, "required": []}
+    assert out[0]["function"]["parameters"] == {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": True}
 
 
 def test_required_pruned_to_existing_properties():
@@ -195,7 +238,8 @@ def test_additional_properties_schema_sanitized():
     })]
     out = sanitize_tool_schemas(tools)
     field = out[0]["function"]["parameters"]["properties"]["dict_field"]
-    assert field["additionalProperties"] == {"type": "object", "properties": {}, "required": []}
+    assert field["additionalProperties"] == {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": True}
 
 
 def test_items_sanitized_in_array_schema():
@@ -210,7 +254,7 @@ def test_items_sanitized_in_array_schema():
     })]
     out = sanitize_tool_schemas(tools)
     items = out[0]["function"]["parameters"]["properties"]["bag"]["items"]
-    assert items == {"type": "object", "properties": {}, "required": []}
+    assert items == {"type": "object", "properties": {}, "required": [], "additionalProperties": True}
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -355,7 +399,8 @@ def test_dependent_schemas_still_recursively_sanitized():
     tools = [_tool("t", copy.deepcopy(schema))]
     out = sanitize_tool_schemas(tools)
     dep_schemas = out[0]["function"]["parameters"]["dependentSchemas"]
-    assert dep_schemas["owner"] == {"type": "object", "properties": {}, "required": []}, (
+    assert dep_schemas["owner"] == {"type": "object", "properties": {}, "required": [],
+                                    "additionalProperties": True}, (
         f"dependentSchemas['owner'] was not fully sanitized: {dep_schemas['owner']!r}"
     )
 

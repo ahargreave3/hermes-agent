@@ -225,6 +225,57 @@ def test_tool_surface_refuses_stub_verdict_before_mutating(board, monkeypatch):
     assert kb.get_task(board, tid).status == "done"
 
 
+def test_empty_metadata_is_still_refused_so_a_dropped_dict_is_distinguishable(board, monkeypatch):
+    """A genuinely empty metadata dict must still be refused after t_15737623.
+
+    The fix passes a non-empty dict through untouched; it must not make ``{}``
+    look like a verdict, because the refusal text is what tells a worker whether
+    its payload was dropped (the t_15737623 symptom) or it simply sent nothing.
+    """
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    tid, run_id = _open_review_run(board, branch_name="dev/example-branch")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    out = json.loads(kt._handle_complete(
+        {"task_id": tid, "summary": GOOD_SUMMARY, "metadata": {}}))
+    assert out.get("error"), out
+    assert "metadata is missing verdict, approved, commit, branch" in out["error"]
+    task = kb.get_task(board, tid)
+    assert task is not None and task.status == "running"
+    _assert_untouched(board, tid, run_id)
+
+
+def test_tool_surface_verdict_metadata_lands_on_the_run_row(board, monkeypatch):
+    """The dict the reviewer sends is what the gate reads and what the run records.
+
+    t_15737623: the served schema collapsed ``metadata`` to ``{}`` before the
+    handler, so every reviewer close was refused as a stub. Given the payload the
+    handler must (a) pass the gate and (b) record every key on the closing run.
+    """
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    tid, run_id = _open_review_run(board, branch_name="dev/example-branch")
+    assert run_id is not None
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    verdict = {"verdict": "approved", "approved": True, "commit": HEX40,
+               "branch": "dev/example-branch", "reviewer_checks": ["18 passed"]}
+    out = json.loads(kt._handle_complete(
+        {"task_id": tid, "summary": GOOD_SUMMARY, "metadata": verdict}))
+    assert "error" not in out, out
+    closing_run = kb.get_run(board, run_id)
+    assert closing_run is not None
+    run_meta = closing_run.metadata or {}
+    for key, value in verdict.items():
+        assert run_meta[key] == value, (key, run_meta)
+    task = kb.get_task(board, tid)
+    assert task is not None
+    assert task.status == "done"
+
+
 def test_tool_surface_leaves_implementer_completions_alone(board, monkeypatch):
     from hermes_cli import kanban_db as kb
     from tools import kanban_tools as kt

@@ -339,6 +339,23 @@ class TestAssembly:
         # activation happened; here it didn't).
         assert "tool_search" not in names
 
+    def test_bridge_arguments_are_served_as_an_open_object(self):
+        """The ``tool_call`` bridge carries the target tool's parameters, so its
+        ``arguments`` object must be served open.
+
+        These bridge schemas are built AFTER ``schema_sanitizer`` runs, so nothing
+        downstream makes the object explicit. A strict tool-call decoder reads a
+        bare ``{"type": "object"}`` as closed and emits ``{}``, which silently
+        strips every argument of every deferred call (same loss as
+        ``kanban_complete`` metadata in card t_15737623).
+        """
+        from tools.deferral import TOOL_CALL_NAME, bridge_tool_schemas
+        bridge = {td["function"]["name"]: td for td in bridge_tool_schemas(deferred_count=2)}[TOOL_CALL_NAME]
+        arguments = (bridge["function"]["parameters"]["properties"]["calls"]["items"]
+                     ["properties"]["arguments"])
+        assert arguments["type"] == "object"
+        assert arguments["additionalProperties"] is True
+
 
 # ---------------------------------------------------------------------------
 # Bridge dispatch
