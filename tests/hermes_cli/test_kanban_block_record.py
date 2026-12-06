@@ -66,6 +66,38 @@ def test_classifier_reads_the_worker_log_not_just_the_category():
     assert "install it in the dev profile" in diagnosis.resolution
 
 
+def test_profile_log_skill_crash_wins_over_an_unrelated_mcp_401():
+    """The reviewer profile log holds BOTH the crash and a fullenrich MCP 401.
+
+    Only the crash is this card's cause: a silent MCP server must not turn a
+    skill crash into a "provider auth" card.
+    """
+    log = (
+        "[pid 20984] Failed to connect to MCP server 'fullenrich': Streamable HTTP connect failed "
+        "(HTTP 401 from POST https://mcp.fullenrich.com/mcp: unauthorized)\n"
+        "[pid 20984] managed worker failed\n"
+        "[pid 20984] Traceback (most recent call last):\n"
+        "[pid 20984] gateway.session_kanban.KanbanSkillsUnavailable: "
+        "skill 'sdlc-review' not loadable on profile 'reviewer'\n"
+    )
+    diagnosis = kbc_block.classify_failure(
+        error_text="Agent crash x2 / pid 20984 exited with code 1 [managed worker lost]",
+        log_tail=log, assignee="reviewer", task_id="t_a29bf4a4",
+    )
+    assert diagnosis.cause == kbc_block.CAUSE_SKILL_UNAVAILABLE
+    assert "sdlc-review" in diagnosis.reason
+    assert "install it in the reviewer profile" in diagnosis.resolution
+
+
+def test_unrelated_mcp_401_alone_is_not_a_provider_auth_failure():
+    diagnosis = kbc_block.classify_failure(
+        error_text="managed worker lost: managed_worker_failed",
+        log_tail="[pid 1] Failed to connect to MCP server 'fullenrich': HTTP 401 unauthorized",
+        assignee="reviewer", task_id="t_z",
+    )
+    assert diagnosis.cause == kbc_block.CAUSE_UNKNOWN
+
+
 def test_workspace_class_carries_the_set_default_workdir_fix():
     diagnosis = kbc_block.classify_failure(
         error_text="workspace: task has workspace_kind=worktree but no workspace_path",
