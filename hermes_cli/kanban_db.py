@@ -2956,13 +2956,14 @@ def review_verdict_gate(
 ) -> None:
     """Refuse a stub close of a review-lane run before any state is written.
 
-    ``force=True`` is the operator override (the operator is the human record,
-    same escape hatch as the live-claim and escalation fences). The refusal is
+    ``force`` does NOT bypass this gate: a review verdict has no operator
+    override, because a forced stub close is exactly the evidence loss the gate
+    exists to prevent (``--force`` still overrides the live-claim fence and the
+    escalation fence, which are ownership questions rather than evidence ones).
+    The parameter is kept for call-site compatibility. The refusal is
     auditable: a ``completion_blocked_stub_verdict`` event lands before the
     raise, and the card plus its run are untouched.
     """
-    if force:
-        return
     problems = review_verdict_problems(
         conn, task_id, summary=summary, metadata=metadata,
         expected_run_id=expected_run_id,
