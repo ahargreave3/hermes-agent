@@ -47,6 +47,10 @@ NO_RESOLUTION = "no resolution recorded"
 # buried the ask behind the routing note. Rendering pulls the question forward.
 _ESCALATION_RE = re.compile(r"^escalated to (?P<target>[A-Za-z0-9_.-]+):\s*(?P<question>.+)$", re.S)
 
+# ``skill 'sdlc-review' not loadable on profile 'reviewer'`` — the crash names its
+# own cause; quote the skill so the operator does not open the profile log.
+_SKILL_NAME_RE = re.compile(r"skill ['\"]([^'\"]+)['\"] not loadable", re.I)
+
 
 @dataclass(frozen=True)
 class BlockDiagnosis:
@@ -95,10 +99,11 @@ _FailureRule = tuple[str, "re.Pattern[str]", str, str]
 _FAILURE_RULES: tuple[_FailureRule, ...] = (
     (
         CAUSE_SKILL_UNAVAILABLE,
-        re.compile(r"kanban_skills_unavailable|could not load (?:the )?skills?|skills? (?:not found|unavailable)",
-                   re.I),
-        "the worker raised kanban_skills_unavailable before its first turn: the card's skills "
-        "could not be loaded in {profile}",
+        re.compile(r"kanban_?skills?_?unavailable|kanban_skills_unavailable"
+                   r"|skill '[^']+' not loadable|could not load (?:the )?skills?"
+                   r"|skills? (?:not found|unavailable)", re.I),
+        "the worker raised kanban_skills_unavailable before its first turn: "
+        "the card's skills could not be loaded in {profile}{skill_detail}",
         "drop the unloadable skill from the card (or install it in {profile}), then "
         "`hermes kanban unblock {task_id}`",
     ),
@@ -112,9 +117,9 @@ _FAILURE_RULES: tuple[_FailureRule, ...] = (
     (
         CAUSE_PROVIDER_AUTH,
         re.compile(
-            r"terminal provider error|invalid[_ -]?api[_ -]?key|\b(?:401|403)\b.*(?:unauthori[sz]ed|forbidden)"
-            r"|unauthori[sz]ed|authentication[_ -]?(?:error|failed)|model[_ -]?not[_ -]?found"
-            r"|no such model|credential (?:rejected|revoked|invalid)",
+            r"terminal provider error|invalid[_ -]?api[_ -]?key|model[_ -]?not[_ -]?found"
+            r"|no such model|credential (?:rejected|revoked|invalid)"
+            r"|(?:provider|credential|api[_ -]?key|auth)[^\n]{0,80}(?:unauthori[sz]ed|forbidden|\b40[13]\b)",
             re.I,
         ),
         "the provider rejected {profile}'s credential or model: {detail}",
@@ -149,11 +154,15 @@ def classify_failure(
     haystack = "\n".join(part for part in (error_text, log_tail) if part)
     detail = _detail_line(haystack) or _sentence(error_text)
     who = assignee or ""
+    skill_match = _SKILL_NAME_RE.search(haystack)
     fields = {
         "who": who or "<assignee>",
         "profile": f"the {who} profile" if who else "the assignee profile",
         "task_id": task_id or "<id>",
         "detail": detail or "no error text was captured",
+        # The skill crash names the offending skill; the reader should not have to
+        # open the profile log to learn which one the card asked for.
+        "skill_detail": f" (skill {skill_match.group(1)!r} is not loadable)" if skill_match else "",
         # The stored workspace error already carries the "workspace:" tag; the
         # sentence supplies it, so quoting it twice reads as a stutter.
         "workspace_detail": re.sub(r"^workspace:\s*", "", detail, flags=re.I)
