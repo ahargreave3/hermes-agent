@@ -347,7 +347,8 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
         assert kb.complete_task(
             conn,
             child_id,
-            summary="approved after parent stabilized",
+            summary="approved after the parent stabilized; gates rerun clean",
+            metadata={"verdict": "approved", "approved": True},
             expected_run_id=review.current_run_id,
         )
         grandchild = kb.get_task(conn, grandchild_id)

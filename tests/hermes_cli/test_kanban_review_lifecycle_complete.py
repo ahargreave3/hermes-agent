@@ -141,7 +141,13 @@ def test_same_card_review_supports_changes_and_approval_without_block_loop(conn)
     assert kb.complete_task(
         conn,
         task_id,
-        summary="Approved after independent verification.",
+        summary="Approved after independent verification: 25 passed, sha matches the handoff.",
+        metadata={
+            "verdict": "approved",
+            "approved": True,
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "branch": "dev/guarded-export",
+        },
         expected_run_id=review_2.current_run_id,
     )
 
