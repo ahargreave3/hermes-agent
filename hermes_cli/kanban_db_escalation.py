@@ -271,14 +271,21 @@ def _requester_name(task: Any, explicit: Optional[str]) -> str:
 
 def _park_card(conn: Any, task: Any, *, question: str, target: str,
                expected_run_id: Optional[int]) -> None:
-    """Park the card ``blocked``/``needs_input`` — the escalation is the block."""
+    """Park the card ``blocked``/``needs_input`` — the escalation is the block.
+
+    The QUESTION is the block reason and the target's answer is the resolution:
+    the 716-character paragraph this used to store ("escalated to andrew: ...")
+    buried the ask behind routing context. Context belongs on the notice comment,
+    which the escalation already writes.
+    """
     from hermes_cli import kanban_db as kb
 
     if task.status not in ("running", "ready"):
         return  # already parked (retry after fixing config) or not dispatchable
     kb.block_task(
-        conn, task.id, reason=f"escalated to {target}: {question}",
-        kind="needs_input", expected_run_id=expected_run_id,
+        conn, task.id, reason=question, kind="needs_input",
+        resolution=f"{target} answers this question on the card, then `hermes kanban unblock {task.id}`",
+        expected_run_id=expected_run_id,
     )
 
 

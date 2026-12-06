@@ -205,8 +205,42 @@ def owner_attempt_note(conn, task_id, lost=None) -> str:
         return ""
     admission = _admission_row(receipt)
     if admission is not None and admission[0] == 'terminal':
+        if admission[1] == 'interrupted':
+            # Not a verdict of the card's own: a gateway generation that ends settles what it
+            # still owns ``interrupted``. The cause is the host, so the note says so.
+            return "owner admission settled interrupted (host gateway generation ended)"
         return f"owner admission settled {admission[1] or 'terminal'}"
     return ""
+
+
+def owner_lost_worker(conn, task_id) -> dict:
+    """The owner's ``worker_lost`` record for the current run, or ``{}``.
+
+    It outranks every other reading of the attempt: the owner watched its managed worker die,
+    so the loss is a worker failure. A gateway generation ending leaves the same
+    ``terminal/interrupted`` admission behind, which is why the interruption classifier must
+    never fire beside this record.
+    """
+    return _latest_run_event(conn, task_id, 'worker_lost')
+
+
+def owner_attempt_interrupted(conn, task_id) -> bool:
+    """True when the owner's own ledger settled this attempt ``interrupted``.
+
+    A gateway generation that ends mid-attempt — restart, deploy, shutdown — settles the
+    admissions it still owns ``terminal/interrupted``. That is a property of the HOST, not of
+    the card: the attempt reached no verdict of its own, and the same card runs again untouched
+    on the next boot. :func:`owner_attempt_note` already says so in the run error; this is the
+    same evidence in the form a booking path can branch on.
+
+    Only that exact pair counts. ``unknown`` (a boot that found another generation's started
+    admission) is ambiguity, not a restart: the pause keeps holding it.
+    """
+    receipt = _owner_receipt(conn, task_id)
+    if receipt is None:
+        return False
+    row = _admission_row(receipt)
+    return row is not None and row[0] == 'terminal' and row[1] == 'interrupted'
 
 
 def reclaim_error(conn, task_id, claim_lock) -> str:

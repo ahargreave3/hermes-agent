@@ -442,9 +442,22 @@ def _kb_completed(task, payload: dict, title: str) -> str:
 
 
 def _kb_timed_out(task, payload: dict, title: str) -> str:
+    """Name the budget that actually ran out; never print ``max_runtime=0s``.
+
+    A per-turn iteration-budget exhaustion is recorded as ``timed_out`` with no
+    ``limit_seconds`` (the card has no ``max_runtime_seconds``), so the old
+    ``or 0`` clause read as "killed after 0 seconds". Say which limit fired.
+    """
     with contextlib.suppress(TypeError, ValueError):
-        return f" timed out (max_runtime={int(payload.get('limit_seconds') or 0)}s); will retry"
-    return " timed out (max_runtime=0s); will retry"
+        limit = int(payload.get("limit_seconds") or 0)
+        if limit:
+            return f" timed out (max_runtime={limit}s); will retry"
+    budget = payload.get("budget_max")
+    if budget:
+        return f" timed out (iteration budget {payload.get('budget_used')}/{budget}); will retry"
+    error = str(payload.get("error") or getattr(task, "last_failure_error", "") or "").strip()
+    first = error.splitlines()[0][:120] if error else ""
+    return f" timed out ({first}); will retry" if first else " timed out; will retry"
 
 
 # kind -> (glyph, suffix after "Kanban <id>"); silent kinds (archived/unblocked) are absent → None.

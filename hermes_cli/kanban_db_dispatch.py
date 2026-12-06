@@ -54,6 +54,18 @@ TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
+# An attempt the HOST ended (its gateway generation went away mid-turn) is not a failure of
+# the card: the run is recorded as ``interrupted``, ``consecutive_failures`` is untouched, and
+# the block record names the restarts as the cause. A card still gets parked once restarts
+# pile up — see ``account_interruption`` — so a host in a restart loop cannot respawn it
+# forever.
+INFRA_RESTART_OUTCOME = "interrupted"
+INFRA_RESTART_CAUSE = "infra_restart"
+INFRA_RESTART_REASON = (
+    "blocked because the host gateway was restarted {count} times during this card's attempts"
+)
+INFRA_RESTART_RESOLUTION = "unblock and let it run; no code change needed"
+
 
 @dataclass
 class DispatchResult:
@@ -98,6 +110,10 @@ class DispatchResult:
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
+    interrupted: list[str] = field(default_factory=list)
+    """Task ids whose run was cut short by the HOST (gateway restart/shutdown): the run is
+    ``interrupted`` and ``consecutive_failures`` was NOT charged. Kept apart from ``crashed``
+    so one log line shows whether the host restarted or the card broke."""
     auto_blocked: list[str] = field(default_factory=list)
     """Task ids auto-blocked by the spawn-failure circuit breaker."""
     timed_out: list[str] = field(default_factory=list)
@@ -610,7 +626,8 @@ def heartbeat_worker(
     return True
 
 
-def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
+def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None,
+                        board: Optional[str] = None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
     SIGTERM, short grace, then SIGKILL. Emits ``timed_out`` and restores the
@@ -708,6 +725,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
+                board=board,
             )
     return timed_out
 
@@ -734,10 +752,12 @@ def detect_stale_running(
     failure, and counting it would let long-running tasks trip the breaker.
     """
     if stale_timeout_seconds <= 0:
+        detect_stale_running._last_interrupted = []  # type: ignore[attr-defined]
         return []
 
     now = int(time.time())
     reclaimed: list[str] = []
+    interrupted_ids: list[str] = []
 
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, t.last_heartbeat_at, t.claim_lock, "
@@ -747,7 +767,10 @@ def detect_stale_running(
         "WHERE t.status = 'running'"
     ).fetchall()
 
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
+    from hermes_cli.kanban_owner_recovery import (
+        owner_attempt_interrupted, owner_attempt_note, owner_lost_worker,
+        owner_reclaim_blocked, owner_reclaim_blocked_after_kill,
+    )
     for row in rows:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -804,6 +827,34 @@ def detect_stale_running(
             }
             payload.update(termination)
 
+            # A restart outranks the absent heartbeat: the owner's ledger says a gateway
+            # generation ended mid-attempt, so this is the HOST's event, not a card that let
+            # its claim rot. Book it ``interrupted`` — the stale streak and the failure budget
+            # stay untouched, and the block record (if restarts pile up) names the restarts.
+            if owner_attempt_interrupted(conn, tid) and not owner_lost_worker(conn, tid):
+                note = owner_attempt_note(conn, tid)
+                payload.update({
+                    "cause": INFRA_RESTART_CAUSE,
+                    "interrupted": True,
+                    "infrastructure": True,
+                })
+                if note:
+                    payload["attempt_note"] = note
+                run_id = _kb._end_run(
+                    conn, tid,
+                    outcome=INFRA_RESTART_OUTCOME, status=INFRA_RESTART_OUTCOME,
+                    error=(
+                        f"no heartbeat for {int(hb_age)}s " if hb_age is not None
+                        else "no heartbeat ever"
+                    ) + f" after {int(elapsed)}s running [{note or 'owner admission settled interrupted'}]"
+                      f" — cause={INFRA_RESTART_CAUSE}: the host gateway generation ended "
+                      "mid-attempt, so this attempt is not charged to the card",
+                    metadata=payload,
+                )
+                _kb._append_event(conn, tid, INFRA_RESTART_OUTCOME, payload, run_id=run_id)
+                interrupted_ids.append(tid)
+                continue
+
             run_id = _kb._end_run(
                 conn, tid,
                 outcome="stale", status="stale",
@@ -817,6 +868,9 @@ def detect_stale_running(
             _kb._append_event(conn, tid, "stale", payload, run_id=run_id)
             reclaimed.append(tid)
 
+    # Side channel (same shape as ``detect_crashed_workers._last_interrupted``): the public
+    # return stays stale-only, and ``dispatch_once`` counts interruptions apart from reclaimed.
+    detect_stale_running._last_interrupted = interrupted_ids  # type: ignore[attr-defined]
     return reclaimed
 
 
@@ -1019,11 +1073,17 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    interrupted: bool = False
+    """The HOST ended this attempt (its gateway generation went away), not the card. The run
+    is ``interrupted`` and no failure is charged (see :func:`_book_interrupted`)."""
 
     @property
     def run_outcome(self) -> str:
-        # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # The host's own ending outranks the exit status it happened to leave behind, and a
+        # rate-limited requeue is recorded as ``rate_limited`` so board history doesn't show a
+        # phantom crash for a quota wall.
+        if self.interrupted:
+            return INFRA_RESTART_OUTCOME
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1117,11 +1177,42 @@ def _classify_dead_worker_exit(
     return _DeadWorker(kind, code, error_text, "crashed", event_payload)
 
 
+def _book_interrupted(dead: _DeadWorker, *, note: str) -> None:
+    """Re-book a dead worker as ``interrupted``: the HOST ended it, not the card.
+
+    ``apply_attempt_note`` folds the owner's own record of the attempt into the booking. When
+    that record says the admission settled ``interrupted``, the attempt was cut off by its
+    gateway generation ending (restart, deploy, shutdown) — the exit status it left behind
+    (a killed pid, or a clean rc=0 from a turn that never finished) describes the kill, not a
+    verdict. The run is therefore ``interrupted``, the error names the cause, and no failure
+    is charged to the card.
+    """
+    dead.interrupted = True
+    dead.rate_limited = False
+    dead.protocol_violation = False
+    dead.terminal_provider = False
+    dead.event_kind = INFRA_RESTART_OUTCOME
+    dead.event_payload.pop("protocol_violation", None)
+    dead.event_payload.pop("terminal_provider", None)
+    dead.event_payload.update({
+        "cause": INFRA_RESTART_CAUSE,
+        "interrupted": True,
+        "infrastructure": True,
+        "attempt_note": note,
+    })
+    head, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
+    dead.error_text = (
+        f"{head} — cause={INFRA_RESTART_CAUSE}: the host gateway generation ended mid-attempt, "
+        f"so this attempt is not charged to the card{sep}{output}"
+    )
+
+
 @dataclass
 class _CrashSweep:
     """Everything ``detect_crashed_workers`` collects inside its reclaim txn."""
 
     crashed: list[str] = field(default_factory=list)
+    interrupted: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
@@ -1141,7 +1232,10 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import (
+            apply_attempt_note, managed_run_exit_code, owner_attempt_interrupted,
+            owner_attempt_note, owner_lost_worker, owner_reclaim_blocked,
+        )
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1163,6 +1257,13 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
+            # The owner's own ledger settled this attempt ``interrupted`` and recorded no lost
+            # managed worker: its gateway generation ended mid-turn. Book the host's cause, not
+            # the killed pid's. A ``worker_lost`` record is the owner saying the worker died,
+            # which is a real failure and keeps the crash booking below.
+            lost = owner_lost_worker(conn, row["id"])
+            if not lost and owner_attempt_interrupted(conn, row["id"]):
+                _book_interrupted(dead, note=owner_attempt_note(conn, row["id"], lost))
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1191,11 +1292,11 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or dead.protocol_violation or dead.interrupted:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
                 # for the board UI and the retry worker (``check_respawn_guard``
-                # judges a rate-limited run by its outcome, not this text); a
-                # below-budget protocol violation never reaches
+                # judges a rate-limited or interrupted run by its outcome, not this
+                # text); a below-budget protocol violation never reaches
                 # ``_record_task_failure``, which stamps this column otherwise.
                 conn.execute(
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
@@ -1203,13 +1304,67 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.interrupted:
+                # A host event, not a strike: the restart ceiling parks a card a host kept
+                # interrupting, but ``consecutive_failures`` stays untouched.
+                sweep.interrupted.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
     return sweep
 
 
-def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]:
+def _interruption_streak(conn: sqlite3.Connection, task_id: str) -> int:
+    """Consecutive ``interrupted`` runs on this card, newest first.
+
+    Ends at the first run that ended any other way: an interruption run broken by a completed
+    (or crashed) attempt says nothing about how often the host is restarting.
+    """
+    streak = 0
+    for row in conn.execute(
+        "SELECT outcome FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC, id DESC",
+        (task_id,),
+    ):
+        if row["outcome"] != INFRA_RESTART_OUTCOME:
+            break
+        streak += 1
+    return streak
+
+
+def account_interruption(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Park a card a restart loop has interrupted past its limit — spending no strike.
+
+    An interruption charges nothing to ``consecutive_failures``, so without a ceiling a host
+    that keeps restarting would respawn the same card forever. The ceiling is the one a crash
+    would face (per-task ``max_retries`` > ``DEFAULT_FAILURE_LIMIT``), and the block record
+    names the HOST: the reason says how many restarts hit the card and the resolution is
+    "unblock and let it run; no code change needed". Returns True when it blocked the card.
+    """
+    streak = _interruption_streak(conn, task_id)
+    row = conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return False  # task deleted mid-loop
+    task_override = _kb._row_get(row, "max_retries")
+    limit = int(task_override) if task_override is not None else DEFAULT_FAILURE_LIMIT
+    if streak < limit:
+        return False
+    return bool(_kb.block_task(
+        conn, task_id,
+        reason=INFRA_RESTART_REASON.format(count=streak),
+        kind="transient",
+        cause=INFRA_RESTART_CAUSE,
+        resolution=INFRA_RESTART_RESOLUTION,
+    ))
+
+
+def _account_interruptions(conn: sqlite3.Connection, task_ids: list[str]) -> list[str]:
+    """``account_interruption`` for every interrupted run this tick; returns the parked ids."""
+    return [tid for tid in dict.fromkeys(task_ids) if account_interruption(conn, tid)]
+
+
+def _account_crashes(conn: sqlite3.Connection, crash_details: list,
+                     board: Optional[str] = None) -> list[str]:
     """Count each crash against the breaker; returns the task ids it tripped.
 
     Protocol violations get a BOUNDED violation-only budget independent of
@@ -1254,6 +1409,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                     "protocol_violations": streak,
                     "protocol_violation_limit": violation_limit,
                 },
+                board=board,
             )
         elif dead.terminal_provider:
             # A retry cannot heal a revoked credential or a missing model, so
@@ -1268,6 +1424,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
+                board=board,
             )
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
@@ -1283,6 +1440,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra=extra,
+                board=board,
             )
         if tripped:
             auto_blocked.append(tid)
@@ -1297,16 +1455,21 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     Clean exit while ``running`` is a protocol violation with a bounded
     violation-only retry budget; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a quota
     wall, released WITHOUT counting a failure and surfaced via the
-    ``_last_rate_limited`` attribute (the return stays crashed-only).
+    ``_last_rate_limited`` attribute (the return stays crashed-only). An
+    attempt its owner settled ``interrupted`` was ended by the HOST (gateway
+    restart/shutdown): it books as ``interrupted``, charges nothing, and is
+    surfaced via ``_last_interrupted``.
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
-    auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    auto_blocked = (_account_crashes(conn, sweep.crash_details, board=board)
+                    if sweep.crash_details else [])
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
-    # requeues did NOT count a failure and are NOT crashes.
+    # requeues and host interruptions did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_interrupted = sweep.interrupted  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -1338,6 +1501,70 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     return sweep.crashed
 
 
+def _managed_worker_log_tail(assignee: Optional[str], *, tail_bytes: int = 4000) -> str:
+    """Last bytes of the assignee profile's ``logs/managed-worker.log`` ('' if absent).
+
+    A managed-worker crash's traceback lands in the PROFILE's private log, not the
+    per-task worker log, so the card used to say "managed worker lost" while the
+    ``ValueError`` sat in a file the operator had to know to open. Read only for an
+    explicit managed-worker failure: otherwise that log belongs to other turns and
+    its tracebacks would misattribute a cause.
+    """
+    if not assignee:
+        return ""
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        root = get_default_hermes_root()
+        home = root if assignee == "default" else root / "profiles" / assignee
+        path = home / "logs" / "managed-worker.log"
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
+                fh.readline()  # drop the partial first line
+            return fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _block_record(
+    conn: sqlite3.Connection, task_id: str, *, error: str, board: Optional[str] = None,
+) -> "tuple[str, str, str]":
+    """``(cause, reason, resolution)`` for a card the breaker is about to park.
+
+    The board used to persist only ``last_failure_error``: the dominant message was
+    a CATEGORY the dispatcher observed ("managed worker lost", "Agent crash") and the
+    classified cause sat in the worker's own log. Read that log tail here and store
+    the cause as data — a knowable cause is never reported as "Agent crash".
+    """
+    from hermes_cli import kanban_block_cause as kbc
+
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    assignee = _kb._row_get(row, "assignee") if row is not None else None
+    log_tail = ""
+    try:
+        log_tail = _kb.read_worker_log(task_id, tail_bytes=4000, board=board) or ""
+    except Exception:  # a missing/unreadable log must never block parking the card
+        log_tail = ""
+    diagnosis = kbc.classify_failure(
+        error_text=error, log_tail=log_tail, assignee=assignee, task_id=task_id,
+    )
+    if diagnosis.cause == kbc.CAUSE_UNKNOWN and re.search(
+        r"managed worker lost|managed_worker_failed", error or "", re.I
+    ):
+        profile_tail = _managed_worker_log_tail(assignee)
+        if profile_tail:
+            retry = kbc.classify_failure(
+                error_text=error, log_tail=profile_tail, assignee=assignee, task_id=task_id,
+            )
+            if retry.cause != kbc.CAUSE_UNKNOWN:
+                diagnosis = retry
+    return diagnosis.cause, diagnosis.reason, diagnosis.resolution
+
+
 def _record_task_failure(
     conn: sqlite3.Connection,
     task_id: str,
@@ -1350,6 +1577,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    board: Optional[str] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1422,13 +1650,15 @@ def _record_task_failure(
 
         # Spawn path (release_claim) is still running and also clears claim
         # state; the timeout/crash path already did.
+        cause, block_reason, block_resolution = _block_record(conn, task_id, error=error, board=board)
         conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                if release_claim else "")
-            + "consecutive_failures = ?, last_failure_error = ? "
+            + "consecutive_failures = ?, last_failure_error = ?, "
+            "block_cause = ?, block_reason = ?, block_resolution = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
-            (failures, error, task_id),
+            (failures, error, cause, block_reason, block_resolution, task_id),
         )
         payload = {
             "failures": failures,
@@ -1437,6 +1667,11 @@ def _record_task_failure(
             "error": error,
             "trigger_outcome": outcome,
             "retry_status": retry_status,
+            # The block RECORD: the card renders "Blocked because" / "To unblock"
+            # from these, so the classified cause replaces the bare category.
+            "cause": cause,
+            "reason": block_reason,
+            "resolution": block_resolution,
         }
         run_id = None
         if end_run:
@@ -1967,6 +2202,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            board=board,
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -2005,7 +2241,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, str(exc),
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
-            infrastructure=infrastructure,
+            infrastructure=infrastructure, board=board,
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -2024,15 +2260,23 @@ def _run_reclaim_phase(
     reap_worker_zombies()
     result.reaped_terminal_workers = reap_terminal_workers(conn)
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
+    result.interrupted.extend(getattr(_kb.release_stale_claims, "last_interrupted", []) or [])
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
+    result.interrupted.extend(getattr(detect_stale_running, "_last_interrupted", []) or [])
     result.crashed = detect_crashed_workers(conn, board=board)
     # Side-channel attributes (see detect_crashed_workers); rate-limited tasks
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
-    result.timed_out = enforce_max_runtime(conn)
+    result.interrupted.extend(getattr(detect_crashed_workers, "_last_interrupted", []) or [])
+    # One ceiling for every reclaim path that booked a HOST interruption this tick: charge
+    # nothing, but park a card a restart loop has interrupted past its limit. ``reclaimed``
+    # stays the TTL count it always was, so the tick line separates the two numbers.
+    if result.interrupted:
+        result.auto_blocked.extend(_account_interruptions(conn, result.interrupted))
+    result.timed_out = enforce_max_runtime(conn, board=board)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 

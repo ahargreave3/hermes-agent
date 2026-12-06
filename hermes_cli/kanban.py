@@ -487,6 +487,33 @@ def _print_section(title: str, lines) -> None:
         print(line)
 
 
+def _block_event_context(events) -> tuple[Optional[str], Optional[dict]]:
+    """``(last block reason, escalation evidence)`` for a card's events.
+
+    Legacy cards persisted no block record on ``tasks``: the reason lives on the
+    ``blocked``/``gave_up`` event and an escalation's question on ``escalated``.
+    Reading them is what lets a card parked before the record existed still render
+    "Blocked because" / "To unblock" instead of an empty row. The scan is shared
+    with the dashboard and the tool surface (``kanban_block_cause``) so three
+    surfaces cannot drift on what a blocked card says.
+    """
+    from hermes_cli import kanban_block_cause as kbc_block
+
+    return kbc_block.block_event_context(events)
+
+
+def _print_block_record(task, events, board: Optional[str] = None) -> None:
+    """The two lines a blocked card must answer: what stopped it, what unblocks it."""
+    from hermes_cli import kanban_block_cause as kbc_block
+
+    view = kbc_block.block_view_for_task(task, events, board=board)
+    print()
+    print(f"  Blocked because: {view.reason}")
+    print(f"  To unblock:      {view.resolution}")
+    if view.cause and view.cause != kbc_block.CAUSE_UNKNOWN:
+        print(f"  cause:           {view.cause}")
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     rsk, rc = _run_state_kwargs(args, "show")
     if rc:
@@ -542,6 +569,11 @@ def _cmd_show(args: argparse.Namespace) -> int:
         else:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
+
+    # A blocked card leads with what stopped it and what unblocks it, before the
+    # diagnostics/log detail: the reader's first question is "what do I do next".
+    if task.status == "blocked":
+        _print_block_record(task, events)
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
     from hermes_cli import kanban_diagnostics as kd
@@ -1005,6 +1037,16 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
 def _cmd_block(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     kind = getattr(args, "kind", None)
+    resolution = _stripped_or_none(getattr(args, "resolution", None))
+    # needs_input / capability park a card for a HUMAN: the resolution IS the card.
+    # Enforced here (operator-facing) and derived in ``block_task`` (every other
+    # writer: dashboard drag, goal-loop callbacks), so the "To unblock: no
+    # resolution recorded" dead end is unreachable from either side.
+    if kind in ("needs_input", "capability") and not resolution:
+        return _err(
+            f"kanban block --kind {kind} requires --resolution: one sentence naming the exact "
+            f"action that unblocks this card and whose it is, e.g. "
+            f"--resolution 'Andrew approves the gateway restart, then unblock this card'", 2)
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
@@ -1022,10 +1064,14 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
                            else "orchestration attention needed")
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
+            unblock = landed.block_resolution if landed else resolution
+            if unblock:
+                return f"Blocked {tid}{suffix}\n  To unblock: {unblock}"
             return f"Blocked {tid}{suffix}"
 
         op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
+            conn, tid, reason=reason, kind=kind, resolution=resolution,
+            expected_run_id=_worker_run_id_for(tid)))
         return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
 
 

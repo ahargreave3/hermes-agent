@@ -908,6 +908,10 @@ _LATER_TASK_COLUMNS = (
     # Typed block reason (VALID_BLOCK_KINDS); NULL = generic human blocker.
     ("block_kind", "block_kind TEXT"),
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
+    # The block RECORD (see SCHEMA_SQL): cause enum + one-line cause + one-line fix.
+    ("block_cause", "block_cause TEXT"),
+    ("block_reason", "block_reason TEXT"),
+    ("block_resolution", "block_resolution TEXT"),
     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
     ("worker_started_at", "worker_started_at INTEGER"),
 )

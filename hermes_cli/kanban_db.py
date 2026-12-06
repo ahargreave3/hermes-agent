@@ -31,6 +31,7 @@ from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import project_from_source_task
+from hermes_cli.kanban_block_cause import BLOCK_CAUSES, derived_resolution
 from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -109,6 +110,8 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
+# ``BLOCK_CAUSES`` (the ``tasks.block_cause`` enum) lives with its classifier in
+# ``hermes_cli.kanban_block_cause`` and is imported at module top.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
@@ -638,6 +641,13 @@ class Task:
     # VALID_BLOCK_KINDS or None (legacy); kept across unblock so a same-kind re-block reads as a loop.
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
+    # The block RECORD: what stopped it and what unblocks it, in one sentence each.
+    # ``block_cause`` is one of ``kanban_block_cause.BLOCK_CAUSES`` (NULL = legacy
+    # block, classified at render time); ``block_resolution`` is NULL on cards
+    # parked before the record existed (rendered as "no resolution recorded").
+    block_cause: Optional[str] = None
+    block_reason: Optional[str] = None
+    block_resolution: Optional[str] = None
     completion_contract: Optional[str] = None
 
     @classmethod
@@ -675,6 +685,7 @@ _TASK_OPTIONAL_COLUMNS = (
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
     "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+    "block_cause", "block_reason", "block_resolution",
 )
 
 
@@ -875,7 +886,18 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- What stopped it, as data rather than prose: one of
+    -- ``kanban_block_cause.BLOCK_CAUSES``. NULL on cards parked before the record
+    -- existed (rendered by classifying the stored failure error).
+    block_cause          TEXT,
+    -- One sentence: what stopped the card. Written by ``block_task`` (worker,
+    -- dispatcher breaker, escalation) so the board never shows a category
+    -- ("Agent crash") where a cause was knowable.
+    block_reason         TEXT,
+    -- One sentence: the exact action that unblocks it, and whose it is. NULL on
+    -- legacy blocks — rendered as "no resolution recorded", never an empty row.
+    block_resolution     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2284,6 +2306,12 @@ def release_stale_claims(
     with ``consecutive_failures`` stuck at 0, so the breaker never trips.
     ``reclaim_task`` (operator path) deliberately resets the counter instead.
 
+    The one exception is an attempt its owner settled ``interrupted`` (its gateway generation
+    ended mid-turn) with no ``worker_lost`` record: that run books as ``interrupted`` and
+    charges nothing, because the card never ran to a verdict of its own. Those ids are also
+    exposed on ``release_stale_claims.last_interrupted`` so the dispatcher's tick line can
+    report them apart from ``reclaimed``.
+
     A host-local worker that is still alive gets its claim *extended* instead
     (a slow model can sit longer than the TTL inside one tool-free call, so no
     heartbeat) — unless ``last_heartbeat_at`` is older than
@@ -2304,6 +2332,7 @@ def release_stale_claims(
     """
     now = int(time.time())
     reclaimed = 0
+    interrupted_ids: list[str] = []
     host_prefix = _host_prefix()
     stale = conn.execute(
         "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
@@ -2312,7 +2341,13 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
+    from hermes_cli.kanban_owner_recovery import (
+        owner_attempt_interrupted, owner_lost_worker, owner_reclaim_blocked,
+        owner_reclaim_blocked_after_kill, reclaim_error,
+    )
+    from hermes_cli.kanban_db_dispatch import (
+        INFRA_RESTART_CAUSE, INFRA_RESTART_OUTCOME,
+    )
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -2343,6 +2378,12 @@ def release_stale_claims(
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
+            # The owner's own ledger says a gateway generation ended mid-attempt and recorded
+            # no lost managed worker: the card never got a verdict, so the run books as
+            # interrupted and charges no failure. A ``worker_lost`` record means the worker
+            # itself died, which stays a failure.
+            interrupted = (owner_attempt_interrupted(conn, row["id"])
+                           and not owner_lost_worker(conn, row["id"]))
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -2366,17 +2407,26 @@ def release_stale_claims(
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
                     "retry_status": retry_status,
+                    **({"cause": INFRA_RESTART_CAUSE, "interrupted": True, "infrastructure": True}
+                       if interrupted else {}),
                 },
+                outcome=INFRA_RESTART_OUTCOME if interrupted else "reclaimed",
             )
             reclaimed += 1
+            if interrupted:
+                interrupted_ids.append(row["id"])
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
+        # An interruption is the host's, not the card's: it stamps the error and charges nothing.
         _record_task_failure(
             conn, row["id"], error,
-            outcome="reclaimed", failure_limit=failure_limit,
+            outcome=INFRA_RESTART_OUTCOME if interrupted else "reclaimed",
+            failure_limit=failure_limit,
             release_claim=False, end_run=False,
+            infrastructure=interrupted,
             event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+            board=get_current_board(),
         )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
@@ -2385,19 +2435,27 @@ def release_stale_claims(
                 assignee=row["assignee"], run_id=run_id, worker_pid=_opt_int(row["worker_pid"]),
                 heartbeat_stale=bool(heartbeat_stale), retry_status=retry_status,
             )
+    # Side channel (public return stays the int it always was): the dispatcher reads this to
+    # report host interruptions apart from reclaims in its one-line tick summary.
+    release_stale_claims.last_interrupted = interrupted_ids  # type: ignore[attr-defined]
     return reclaimed
 
 
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
+    outcome: str = "reclaimed",
 ) -> Optional[int]:
-    """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event
-    (payload merged with the termination report). Caller holds the txn."""
+    """Close the active run as ``outcome`` (default ``reclaimed``) and emit the matching event
+    (payload merged with the termination report). Caller holds the txn.
+
+    ``outcome='interrupted'`` books a reclaim the HOST caused (its gateway generation went
+    away mid-attempt) as the host's event, not as a claim the card let expire.
+    """
     run_id = _end_run(
-        conn, task_id, outcome="reclaimed", status="reclaimed", error=error, metadata=termination,
+        conn, task_id, outcome=outcome, status=outcome, error=error, metadata=termination,
     )
     payload.update(termination)
-    _append_event(conn, task_id, "reclaimed", payload, run_id=run_id)
+    _append_event(conn, task_id, outcome, payload, run_id=run_id)
     return run_id
 
 
@@ -3327,9 +3385,22 @@ def edit_task(
     return True
 
 
+def _open_parent_names(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """``"<id> (<title>)"`` for every parent still holding this card open."""
+    rows = conn.execute(
+        "SELECT l.parent_id, t.title FROM task_links l "
+        "JOIN tasks t ON t.id = l.parent_id "
+        "WHERE l.child_id = ? AND t.status NOT IN ('done', 'archived') "
+        "ORDER BY l.parent_id",
+        (task_id,),
+    ).fetchall()
+    return [f"{row[0]} ({row[1]})" if row[1] else str(row[0]) for row in rows]
+
+
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    resolution: Optional[str] = None, cause: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3337,6 +3408,13 @@ def block_task(
     promote it into a context-free respawn. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any
     transition.
+
+    ``reason`` is the one-sentence cause and ``resolution`` the one-sentence
+    action that unblocks it (``cause`` is a ``kanban_block_cause.BLOCK_CAUSES``
+    enum value). All three are persisted on ``tasks`` and render as "Blocked
+    because" / "To unblock" — a card that states only a category ("Agent crash")
+    gives its reader nothing to act on. Legacy NULLs stay NULL: the renderer
+    classifies the stored failure instead of printing an empty row.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
@@ -3347,6 +3425,14 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    if cause is not None and cause not in BLOCK_CAUSES:
+        raise ValueError(f"block cause must be one of {sorted(BLOCK_CAUSES)} or None")
+    # A block with no stated resolution is the dead end this field exists to
+    # remove. Every writer funnels through here (CLI, dashboard drag, goal-loop
+    # callback, tool), so deriving the one-sentence action from the kind means no
+    # NEW card can render "To unblock: no resolution recorded" (legacy NULL rows
+    # are left alone and classified at render time).
+    resolution_derived = resolution is None
     with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
@@ -3363,16 +3449,22 @@ def block_task(
         if cur_row["status"] == "blocked":
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
+            if resolution_derived:
+                resolution = derived_resolution(kind, task_id=task_id)
             classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
+                "UPDATE tasks SET block_kind = ?, block_recurrences = 1, "
+                "block_cause = COALESCE(?, block_cause), "
+                "block_reason = COALESCE(?, block_reason), "
+                "block_resolution = COALESCE(?, block_resolution) "
                 "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
                 "AND current_run_id IS NULL",
-                (kind, task_id),
+                (kind, cause, reason, resolution, task_id),
             ).rowcount
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
+                "kind": kind, "reason": reason, "resolution": resolution, "cause": cause,
+                "classified_in_place": True,
             })
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
@@ -3385,9 +3477,13 @@ def block_task(
         if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
+        if resolution_derived:
+            resolution = derived_resolution(
+                kind, task_id=task_id, parents=_open_parent_names(conn, task_id))
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+            resolution=resolution, cause=cause,
         )
         if rekind_reason:
             payload["requested_kind"] = requested_kind
@@ -3398,11 +3494,14 @@ def block_task(
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
+                       block_cause   = ?,
+                       block_reason  = ?,
+                       block_resolution = ?,
                        {set_sql}
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """
-        params = (*params, task_id)
+        params = (cause, reason, resolution, *params, task_id)
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
@@ -3420,6 +3519,7 @@ def block_task(
 def _route_block(
     kind: Optional[str], reason: Optional[str], source_status: str, *,
     prev_kind: Optional[str], prev_recurrences: int,
+    resolution: Optional[str] = None, cause: Optional[str] = None,
 ) -> tuple[str, str, str, tuple, dict]:
     """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
 
@@ -3434,12 +3534,13 @@ def _route_block(
     (un-typed None compares equal to a prior un-typed block). At
     ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
     """
-    payload = {"reason": reason, "kind": kind, "source_status": source_status}
+    record = {"reason": reason, "resolution": resolution, "cause": cause}
+    payload = {**record, "kind": kind, "source_status": source_status}
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
     recurrences = prev_recurrences + 1 if prev_kind == kind else 1
     set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
-    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
+    payload = {**record, "kind": kind, "recurrences": recurrences, "source_status": source_status}
     if recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT
         return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload

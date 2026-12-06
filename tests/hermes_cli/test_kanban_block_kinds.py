@@ -198,3 +198,36 @@ def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
 # ---------------------------------------------------------------------------
 
 
+
+
+def test_cli_refuses_a_human_block_without_a_resolution(
+    kanban_home: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--kind needs_input`` (and ``capability``) without ``--resolution`` is the
+    dead end the card was filed for: refuse it at the CLI with the fix in the
+    message instead of storing a card that renders "no resolution recorded"."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, title="needs a decision")
+        for kind in ("needs_input", "capability"):
+            args = argparse.Namespace(
+                task_id=tid, ids=None, reason=["the", "answer", "is", "unknown"], kind=kind)
+            assert kanban_cli._cmd_block(args) == 2
+            err = capsys.readouterr().err
+            assert "--resolution" in err and kind in err
+            assert kb.get_task(conn, tid).status == "running"
+
+
+def test_cli_stores_the_resolution_it_is_given(
+    kanban_home: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, title="needs a decision")
+        args = argparse.Namespace(
+            task_id=tid, ids=None, reason=["the", "answer", "is", "unknown"],
+            kind="needs_input", resolution="Andrew answers on the card, then unblocks it")
+        assert kanban_cli._cmd_block(args) == 0
+        out = capsys.readouterr().out
+        assert "To unblock: Andrew answers on the card, then unblocks it" in out
+        parked = kb.get_task(conn, tid)
+        assert parked.block_kind == "needs_input"
+        assert parked.block_resolution == "Andrew answers on the card, then unblocks it"

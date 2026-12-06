@@ -54,7 +54,10 @@ KANBAN_SHOW_SCHEMA = _schema(
         "It also carries the title and recent events. Use this to (re)orient yourself before "
         "starting work, especially on retries. The response includes a "
         "pre-formatted ``worker_context`` string suitable for inclusion "
-        "verbatim in your reasoning. Outside a dispatcher-spawned worker "
+        "verbatim in your reasoning. A blocked card also carries ``block_cause``, "
+        "``block_reason``, ``block_resolution`` and a rendered ``block_view`` "
+        "(what stopped it / the action that unblocks it) — never re-derive those "
+        "from the failure text. Outside a dispatcher-spawned worker "
         "there is no default task: a bare call returns a pointer to "
         "``kanban_list`` instead of task state."
     ),
@@ -195,9 +198,16 @@ KANBAN_BLOCK_SCHEMA = _schema(
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
         "reason": _prop("string", (
-                "What you need answered or what stopped you, in one or "
-                "two sentences. Don't paste the whole conversation; the "
-                "human has the board and can ask follow-ups via comments."
+                "One sentence: what stopped the work. Don't paste the whole "
+                "conversation; the human has the board and can ask follow-ups via "
+                "comments. Deeper context belongs in a kanban_comment."
+        )),
+        "resolution": _prop("string", (
+                "One sentence: the EXACT action that unblocks this card, and whose "
+                "it is (e.g. 'Andrew approves the restart, then unblock this card'). "
+                "Rendered as 'To unblock' under the reason. Required for "
+                "'needs_input' and 'capability' — a card nobody can action is the bug "
+                "this field exists to prevent."
         )),
         "kind": {
             "type": "string",
