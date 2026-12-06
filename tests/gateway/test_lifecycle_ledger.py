@@ -381,3 +381,82 @@ def test_record_startup_ignores_a_watchdog_reason_without_an_exited_phase(tmp_pa
     record_startup(home=tmp_path)
     assert "prior_exit_reason" not in _read_sentinel(tmp_path)
     assert _exit_diag_records(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# mark_planned_exit: the CLI's own force-kill is a planned stop, not a crash
+# ---------------------------------------------------------------------------
+
+
+def test_mark_planned_exit_clears_the_unclean_verdict_for_a_dead_owner(tmp_path: Path) -> None:
+    """A stop that ends in the CLI's hard kill must not read as a crash on the next boot."""
+    from gateway.lifecycle_ledger import mark_planned_exit, prior_exit_was_unclean
+
+    _write_sentinel(tmp_path, {"phase": "running", "pid": _DEAD_PID, "start_time": 1000.0,
+                               "started_at": "2026-07-11T04:30:00+00:00"})
+
+    assert mark_planned_exit(_DEAD_PID, home=tmp_path) is True
+    assert _read_sentinel(tmp_path)["phase"] == "exited"
+    assert _read_sentinel(tmp_path)["exit_reason"] == "cli_planned_stop"
+
+    # The next boot claims the sentinel: nothing to report, and no crash notice is owed.
+    assert record_startup(home=tmp_path) is None
+    assert prior_exit_was_unclean(home=tmp_path) is False
+
+
+def test_mark_planned_exit_refuses_a_foreign_pid(tmp_path: Path) -> None:
+    """Never vouch for a life the sentinel does not name (PID reuse / another profile)."""
+    from gateway.lifecycle_ledger import mark_planned_exit
+
+    _write_sentinel(tmp_path, {"phase": "running", "pid": _DEAD_PID, "start_time": 1000.0})
+    assert mark_planned_exit(_DEAD_PID + 1, home=tmp_path) is False
+    assert _read_sentinel(tmp_path)["phase"] == "running"
+
+
+def test_mark_planned_exit_refuses_a_live_owner(tmp_path: Path) -> None:
+    """A gateway that survived the kill has not exited: its sentinel must stay ``running``."""
+    from gateway.lifecycle_ledger import mark_planned_exit
+
+    record_startup(home=tmp_path)  # a real claim: this process, its own pid/create_time
+    assert _read_sentinel(tmp_path)["pid"] == os.getpid()
+
+    assert mark_planned_exit(os.getpid(), home=tmp_path) is False
+    assert _read_sentinel(tmp_path)["phase"] == "running"
+
+
+def test_mark_planned_exit_is_a_no_op_on_an_already_clean_sentinel(tmp_path: Path) -> None:
+    from gateway.lifecycle_ledger import mark_planned_exit
+
+    _write_sentinel(tmp_path, {"phase": "exited", "pid": _DEAD_PID, "exit_code": 0,
+                               "exit_reason": "graceful_shutdown"})
+    assert mark_planned_exit(_DEAD_PID, home=tmp_path) is False
+    assert _read_sentinel(tmp_path)["exit_reason"] == "graceful_shutdown"
+
+
+# ---------------------------------------------------------------------------
+# prior_exit_was_unclean: the boot pass's question
+# ---------------------------------------------------------------------------
+
+
+def test_prior_exit_was_unclean_reads_the_carried_verdict(tmp_path: Path) -> None:
+    from gateway.lifecycle_ledger import prior_exit_was_unclean
+
+    _write_sentinel(tmp_path, {"phase": "running", "pid": os.getpid(), "start_time": 2000.0})
+    assert prior_exit_was_unclean(home=tmp_path) is False
+    _write_sentinel(tmp_path, {"phase": "running", "pid": os.getpid(), "start_time": 2000.0,
+                               "prior_unclean_exit": True})
+    assert prior_exit_was_unclean(home=tmp_path) is True
+
+
+def test_prior_exit_was_unclean_accepts_a_watchdog_exit_reason(tmp_path: Path) -> None:
+    from gateway.lifecycle_ledger import prior_exit_was_unclean
+
+    _write_sentinel(tmp_path, {"phase": "running", "pid": os.getpid(), "start_time": 2000.0,
+                               "prior_exit_reason": "loop_liveness_watchdog"})
+    assert prior_exit_was_unclean(home=tmp_path) is True
+
+
+def test_prior_exit_was_unclean_is_false_without_a_sentinel(tmp_path: Path) -> None:
+    from gateway.lifecycle_ledger import prior_exit_was_unclean
+
+    assert prior_exit_was_unclean(home=tmp_path) is False

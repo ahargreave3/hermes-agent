@@ -1868,6 +1868,7 @@ def stop_profile_gateway() -> bool:
         from hermes_cli.gateway_windows import (
             _drain_gateway_pid,
             _force_terminate_known_gateway_pids,
+            _record_planned_exit_for_killed,
             _windows_stop_drain_timeout,
         )
 
@@ -1875,7 +1876,10 @@ def stop_profile_gateway() -> bool:
         # recycled during the wait, terminate_pid's start-time mismatch refuses the taskkill.
         expected_start_time = get_process_start_time(pid)
         if not _drain_gateway_pid(pid, _windows_stop_drain_timeout()):
-            _force_terminate_known_gateway_pids({pid: expected_start_time})
+            # The kill is this CLI's own planned stop, so the ledger must not file it as a crash.
+            _record_planned_exit_for_killed(
+                _force_terminate_known_gateway_pids({pid: expected_start_time})
+            )
     else:
         _mark_planned_stop(pid)
         try:
@@ -5245,11 +5249,11 @@ def _restart_all(system: bool, detach: bool = False) -> None:
         sys.exit(GATEWAY_FATAL_CONFIG_EXIT_CODE)
     # No live owner: stop/kill/start as the host root, not as the invoking profile (whose own
     # gateway the run-side guard would refuse — the host stayed down after a Desktop update).
-    with restart_all_verb_scope(owner) as owe_online_notice:
-        _restart_all_as_host(owner, system, detach, owe_online_notice)
+    with restart_all_verb_scope(owner):
+        _restart_all_as_host(owner, system, detach)
 
 
-def _restart_all_as_host(owner, system: bool, detach: bool = False, owe_online_notice=lambda: None) -> None:
+def _restart_all_as_host(owner, system: bool, detach: bool = False) -> None:
     service_stopped = _stop_installed_service(system)
     if owner is not None:
         # Stop ONLY the host process: its served set comes back with it, and any per-profile
@@ -5270,7 +5274,6 @@ def _restart_all_as_host(owner, system: bool, detach: bool = False, owe_online_n
     # no-op: the re-entered `gateway run` below read the corpse's record and ATTACHED to it.
     _discard_dead_host_record()
     _forget_host_gateway_probe()  # the retraction invalidates only a removed record; drop the memo anyway
-    owe_online_notice()  # old host gone, new one not started: only the new boot can see it
 
     print("Starting gateway...")
     # Even without a registered task, gateway_windows.start() uses the detached launcher.
