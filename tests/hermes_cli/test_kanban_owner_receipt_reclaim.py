@@ -157,7 +157,7 @@ def board(tmp_path, monkeypatch):
 
 # --- the incident shape is named by diagnostics and reclaimed by the platform's own paths --
 
-def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_reclaimed(board):
+def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_released(board):
     """Every reclaim path declined this card and no diagnostic could see it; both must now act."""
     board.dead_attempt("t_ghost")
     board.dead_attempt("t_ghost2")
@@ -175,7 +175,10 @@ def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_reclaimed(board)
     row = board.state("t_ghost")
     assert (row["status"], row["claim_lock"], row["worker_pid"], row["current_run_id"]) == ("ready", None, None, None)
     run = board.conn.execute("SELECT status, outcome FROM task_runs WHERE task_id = 't_ghost'").fetchone()
-    assert tuple(run) == ("reclaimed", "reclaimed")
+    # The owner settled this admission ``interrupted`` with no ``worker_lost`` record: the
+    # HOST (a gateway restart) ended the attempt, so it is released and charges nothing.
+    assert tuple(run) == ("interrupted", "interrupted")
+    assert row["consecutive_failures"] == 0
     assert board.state("t_live")["status"] == "running"
 
 
@@ -218,10 +221,11 @@ def test_a_settled_admission_is_proof_even_while_the_owner_gateway_is_alive(boar
     assert (row["status"], row["claim_lock"], row["worker_pid"]) == ("ready", None, None)
     run = board.conn.execute(
         "SELECT outcome, error FROM task_runs WHERE task_id = 't_gateway'").fetchone()
-    assert run["outcome"] == "reclaimed"
+    # ``interrupted`` with no ``worker_lost`` record is the HOST's event (a gateway restart
+    # settled the admission), so it books ``interrupted`` and charges the card nothing.
+    assert run["outcome"] == "interrupted"
     assert "owner admission settled interrupted" in run["error"]
-    # Booked against the breaker like any other non-completing attempt (A3).
-    assert board.state("t_gateway")["consecutive_failures"] == 1
+    assert board.state("t_gateway")["consecutive_failures"] == 0
     assert board.state("t_bound")["status"] == "running"
 
 
