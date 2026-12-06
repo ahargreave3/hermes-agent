@@ -2563,6 +2563,20 @@ class EmptyCompletionError(ValueError):
         )
 
 
+class ReviewVerdictError(ValueError):
+    """``complete_task`` refused: a review-lane run tried to close the card with
+    something that is not a verdict (stub summary, or missing/disagreeing
+    ``verdict``/``approved``, or a diff card without ``commit``/``branch``).
+    ``.problems`` names each offending field. Nothing was mutated, so the run
+    stays open for a corrected retry. A ``ValueError`` so tool error handlers
+    treat it as recoverable."""
+
+    def __init__(self, task_id: str, problems: Iterable[str]):
+        self.task_id = task_id
+        self.problems = list(problems)
+        super().__init__(review_verdict_refusal_body(self.problems))
+
+
 class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
@@ -2636,6 +2650,12 @@ def complete_task(
     or ``summary``, or a stripped result already stored on the card. Empty or
     whitespace-only evidence raises :class:`EmptyCompletionError` after an
     auditable event. Approving a card out of ``review`` stays exempt.
+    A review-lane completion (completing run's profile ``reviewer``, or a claim
+    opened out of ``review``) is a VERDICT and must also carry a >=40-char
+    ``summary``, a ``verdict``/``approved`` pair that agree, and — on a card
+    with a diff — ``commit`` (40-char sha) plus ``branch``; otherwise
+    :class:`ReviewVerdictError` and nothing is mutated. Implementer handoffs
+    are untouched.
     """
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
@@ -2644,6 +2664,10 @@ def complete_task(
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
+    review_verdict_gate(
+        conn, task_id, summary=summary, metadata=metadata,
+        expected_run_id=expected_run_id, force=force,
+    )
     _gate_undelivered_escalation(conn, task_id, force=force)
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
@@ -2784,6 +2808,179 @@ def _gate_empty_completion(
             },
         )
     raise EmptyCompletionError(task_id)
+
+
+# --- Review-lane verdict gate -------------------------------------------------
+# A completion on a review-lane run is a VERDICT, not a handoff: it is the
+# record that closes someone else's card. Prose in a reviewer skill cannot
+# refuse a tool call, so the shape is enforced here (see t_f0d3d05e).
+
+REVIEW_VERDICT_MIN_SUMMARY_CHARS = 40
+REVIEW_VERDICT_VALUES = ("approved", "changes_requested")
+REVIEW_VERDICT_PROFILE = "reviewer"
+_REVIEW_VERDICT_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_DIFF_METADATA_KEYS = ("commit", "diff_files")
+
+
+def review_verdict_refusal_body(problems: Iterable[str]) -> str:
+    """The shared refusal text: names the offending field(s) and says the card
+    is untouched, so the worker retries with a corrected handoff."""
+    return (
+        f"this is a reviewer verdict but {' and '.join(problems)}. Nothing changed — "
+        "post the verdict as a comment, then retry with the full handoff."
+    )
+
+
+def _completing_run(
+    conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int] = None,
+) -> Optional[Run]:
+    """The run this completion closes: the caller's own run when it proved
+    ownership, else the card's current run."""
+    run_id = int(expected_run_id) if expected_run_id is not None else _current_run_id(conn, task_id)
+    return get_run(conn, run_id) if run_id is not None else None
+
+
+def is_review_verdict_completion(
+    conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int] = None,
+) -> bool:
+    """True when this completion is a review verdict rather than an
+    implementer handoff.
+
+    Two independent signals, either sufficient: the completing run's profile is
+    ``reviewer``, or the card's CURRENT claim was opened out of ``review``
+    (``claimed`` event with ``source_status=review``). A human closing a card
+    that merely sits in ``review`` with no live claim is not a review run and
+    keeps the documented manual-approval path.
+    """
+    run = _completing_run(conn, task_id, expected_run_id)
+    if run is not None and (run.profile or "").strip() == REVIEW_VERDICT_PROFILE:
+        return True
+    row = conn.execute(
+        "SELECT status, claim_lock FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None or row["status"] != "running" or not row["claim_lock"]:
+        return False
+    return _retry_status_for_run(conn, task_id, run.id if run is not None else None) == "review"
+
+
+def _card_carried_diff(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when this card has code behind it: a ``branch_name``, or any run
+    that recorded ``changed_files`` / a ``commit`` / ``diff_files``."""
+    row = conn.execute("SELECT branch_name FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None and (row["branch_name"] or "").strip():
+        return True
+    for prior in list_runs(conn, task_id):
+        meta = prior.metadata if isinstance(prior.metadata, dict) else {}
+        changed = meta.get("changed_files")
+        if isinstance(changed, str):
+            if changed.strip():
+                return True
+        elif isinstance(changed, (list, tuple, set)):
+            if any(str(item).strip() for item in changed):
+                return True
+        for key in _DIFF_METADATA_KEYS:
+            # Presence, not truthiness: a run that recorded the key at all was
+            # reporting code, even when the value came through empty.
+            if key in meta:
+                return True
+    return False
+
+
+def review_verdict_problems(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    expected_run_id: Optional[int] = None,
+) -> list[str]:
+    """Every way this completion fails to be a verdict; empty when it is one
+    (or when the completion is an implementer handoff, which is untouched).
+
+    Only ``summary`` satisfies the length rule — ``result`` and
+    ``metadata['summary']`` are ignored, which is the loophole being closed.
+    """
+    if not is_review_verdict_completion(conn, task_id, expected_run_id):
+        return []
+    problems: list[str] = []
+    text = summary.strip() if isinstance(summary, str) else ""
+    if len(text) < REVIEW_VERDICT_MIN_SUMMARY_CHARS:
+        unit = "char" if len(text) == 1 else "chars"
+        problems.append(f"summary is {len(text)} {unit} (<{REVIEW_VERDICT_MIN_SUMMARY_CHARS})")
+    md = metadata if isinstance(metadata, dict) else {}
+    verdict = md.get("verdict")
+    approved = md.get("approved")
+    verdict_ok = isinstance(verdict, str) and verdict in REVIEW_VERDICT_VALUES
+    missing: list[str] = []
+    invalid: list[str] = []
+    if "verdict" not in md or verdict is None:
+        missing.append("verdict")
+    elif not verdict_ok:
+        invalid.append(
+            f"metadata.verdict={verdict!r} is not one of {'/'.join(REVIEW_VERDICT_VALUES)}")
+    if "approved" not in md or approved is None:
+        missing.append("approved")
+    elif not isinstance(approved, bool):
+        invalid.append(f"metadata.approved={approved!r} is not a bool")
+    elif verdict_ok and approved != (verdict == "approved"):
+        invalid.append(
+            f"metadata.approved={approved} disagrees with verdict={verdict!r}")
+    if _card_carried_diff(conn, task_id):
+        commit = md.get("commit")
+        branch = md.get("branch")
+        if "commit" not in md or commit is None:
+            missing.append("commit")
+        elif not (isinstance(commit, str) and _REVIEW_VERDICT_COMMIT_RE.match(commit)):
+            invalid.append(
+                f"metadata.commit={commit!r} is not a 40-char lowercase sha")
+        if "branch" not in md or branch is None:
+            missing.append("branch")
+        elif not isinstance(branch, str):
+            invalid.append(f"metadata.branch={branch!r} is not a string")
+        elif not branch.strip():
+            invalid.append("metadata.branch is empty")
+    if missing:
+        problems.append("metadata is missing " + ", ".join(missing))
+    problems.extend(invalid)
+    return problems
+
+
+def review_verdict_gate(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    summary: Optional[str],
+    metadata: Optional[dict],
+    expected_run_id: Optional[int] = None,
+    force: bool = False,
+) -> None:
+    """Refuse a stub close of a review-lane run before any state is written.
+
+    ``force=True`` is the operator override (the operator is the human record,
+    same escape hatch as the live-claim and escalation fences). The refusal is
+    auditable: a ``completion_blocked_stub_verdict`` event lands before the
+    raise, and the card plus its run are untouched.
+    """
+    if force:
+        return
+    problems = review_verdict_problems(
+        conn, task_id, summary=summary, metadata=metadata,
+        expected_run_id=expected_run_id,
+    )
+    if not problems:
+        return
+    md = metadata if isinstance(metadata, dict) else {}
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "completion_blocked_stub_verdict",
+            {
+                "problems": problems,
+                "summary_preview": _first_line(summary, 200) or None,
+                "verdict": md.get("verdict"),
+                "approved": md.get("approved"),
+            },
+        )
+    raise ReviewVerdictError(task_id, problems)
 
 
 def _gate_undelivered_escalation(
