@@ -115,12 +115,22 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "Run History on the dashboard and in downstream "
                 "workers' context."
         )),
-        "metadata": _prop("object", (
+        "metadata": {
+            "type": "object",
+            "description": (
                 "Free-form dict of structured facts about this "
                 "attempt — {\"changed_files\": [...], \"tests_run\": 12, "
                 "\"findings\": [...]}. Surfaced to downstream "
                 "workers alongside ``summary``."
-        )),
+            ),
+            # A free-form dict must say it is open. Without this key the
+            # served schema is an object with no declared properties, and a
+            # strict tool-call decoder (OpenRouter/Wafer on deepseek-v4.1)
+            # reads that as CLOSED and collapses the dict to {} before the
+            # handler sees it (card t_15737623: every reviewer verdict arrived
+            # as metadata={}). Same declaration as kanban_request_review.
+            "additionalProperties": True,
+        },
         "result": _prop("string", (
                 "Short result log line (legacy field, maps to "
                 "task.result). Use ``summary`` instead when "
