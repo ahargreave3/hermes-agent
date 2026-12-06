@@ -425,11 +425,40 @@ class KanbanSkillsUnavailable(ValueError):
         self.detail = detail
 
 
-def skills_unavailable_detail(context, missing) -> str:
-    """``skill '<name>' not loadable on profile '<profile>'`` per missing skill — the one wording
-    the log, the board and the retry worker share."""
+def skills_unavailable_detail(context, missing, fallback_armed: bool | None = None) -> str:
+    """One operator-facing line per missing skill — the same wording the log, the board and the
+    retry worker share.
+
+    The install-tree fallback records WHY a bundled name produced nothing
+    (``agent.skill_commands.bundled_skill_failure``): a name the install does not ship reads as
+    such, while an exception carries its measured error text. Collapsing both into "not loadable"
+    is what hid the dead review lane's real cause (#review lane).
+
+    *fallback_armed* is the caller's measured answer to "was the install-tree fallback even
+    consulted?". A refusal that cannot say that is the defect this wording exists to prevent: a
+    lane refusing because the *dispatch host never armed the fallback* reads identically to a lane
+    refusing because the skill is missing.
+    """
     profile = str(context.get('profile') or '')
-    return '; '.join(f"skill '{name}' not loadable on profile '{profile}'" for name in missing)
+    try:
+        from agent.skill_commands import BUNDLED_LOAD_ERROR, bundled_skill_failure
+    except Exception:  # pragma: no cover — never let the diagnostic lose the refusal
+        BUNDLED_LOAD_ERROR, bundled_skill_failure = None, None
+    parts = []
+    for name in missing:
+        failure = bundled_skill_failure(name) if bundled_skill_failure else None
+        if failure and failure.get('outcome') == BUNDLED_LOAD_ERROR:
+            parts.append(f"skill '{name}' could not be loaded from the install tree: "
+                         f"{failure.get('detail') or 'unknown error'}")
+        elif failure:
+            parts.append(f"skill '{name}' not loadable on profile '{profile}' "
+                         f"(the install tree does not ship it: {failure.get('detail') or 'not found'})")
+        elif fallback_armed is False:
+            parts.append(f"skill '{name}' not loadable on profile '{profile}' "
+                         f"(no install-tree fallback was armed for this attempt)")
+        else:
+            parts.append(f"skill '{name}' not loadable on profile '{profile}'")
+    return '; '.join(parts)
 
 
 def _record_skills_unavailable(context, detail: str) -> None:
@@ -461,17 +490,55 @@ def _record_skills_unavailable(context, detail: str) -> None:
         log.exception('kanban skill-unavailable log write failed')
 
 
+def review_lane_fallbacks_for(context) -> tuple[list[str], str]:
+    """The install-tree identifiers this attempt may fall back for, and where that was decided.
+
+    The frame's ``review_skills`` is the dispatch host's answer. A host started before that key
+    existed sends nothing, and a review lane that then refuses cannot be told apart from a profile
+    that genuinely lacks the skill — the exact blindness that kept the review lane dead after the
+    fallback was committed. The lane is a fact in the board this worker is bound to, so the worker
+    re-derives it from there instead of trusting a frame that may predate the field.
+
+    Returns ``(identifiers, source)`` with source in ``'frame' | 'board' | 'none'``.
+    """
+    armed = [str(name) for name in (context.get('review_skills') or ()) if str(name or '').strip()]
+    if armed:
+        return armed, 'frame'
+    try:
+        import logging
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli.kanban_review_skill import review_lane_fallbacks
+        with connect_closing(Path(context['db'])) as conn:
+            if kb._retry_status_for_run(conn, context['task_id'], context['run_id']) == 'review':
+                fallbacks = review_lane_fallbacks(context.get('skills') or ())
+                logging.getLogger(__name__).warning(
+                    "review lane: the frame carried no review_skills (%s); re-derived the "
+                    "install-tree fallback %s from the board", context.get('profile'), fallbacks)
+                return [str(name) for name in fallbacks], 'board'
+    except Exception:  # never turn a diagnostic into a different refusal
+        import logging
+        logging.getLogger(__name__).exception(
+            "review lane: could not re-derive the install-tree fallback from the board")
+    return [], 'none'
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
+    fallbacks, fallback_source = review_lane_fallbacks_for(context)
+    import logging
+    logging.getLogger(__name__).info(
+        "kanban preload: skills=%s install-tree fallbacks=%s (armed by %s)",
+        context.get('skills'), fallbacks, fallback_source)
     skills, loaded, missing = build_preloaded_skills_prompt(
         context['skills'], task_id=agent.session_id,
-        bundled_fallback=context.get('review_skills') or ())
+        bundled_fallback=fallbacks)
     if missing and not loaded:
         # Fail closed: never run a lane without the guidance it was launched for. The review
         # skill resolves from the install tree when the profile's copy was pruned (see
         # agent.skill_commands._load_bundled_skill_payload), so reaching this means the skill is
         # genuinely unloadable here — name it, name the profile, then refuse.
-        detail = skills_unavailable_detail(context, missing)
+        detail = skills_unavailable_detail(context, missing, fallback_armed=bool(fallbacks))
         _record_skills_unavailable(context, detail)
         raise KanbanSkillsUnavailable(detail)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)

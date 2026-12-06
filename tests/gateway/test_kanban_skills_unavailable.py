@@ -42,6 +42,15 @@ def _board(tmp_path, monkeypatch):
     return task
 
 
+@pytest.fixture(autouse=True)
+def _clean_fallback_outcomes():
+    """The install-tree outcome registry is process-global; a leaked row would rewrite this wording."""
+    from agent.skill_commands import clear_bundled_skill_failures
+    clear_bundled_skill_failures()
+    yield
+    clear_bundled_skill_failures()
+
+
 @pytest.fixture
 def claimed(tmp_path, monkeypatch):
     task = _board(tmp_path, monkeypatch)
@@ -67,12 +76,78 @@ class TestDetailWording:
         assert skills_unavailable_detail({'profile': 'dev'}, ['a', 'b']) == (
             "skill 'a' not loadable on profile 'dev'; skill 'b' not loadable on profile 'dev'")
 
+    def test_a_load_error_carries_the_measured_exception(self, monkeypatch):
+        """The gate: an install-tree exception must be readable in the refusal itself."""
+        from agent import skill_commands as sc
+        from gateway.session_kanban import skills_unavailable_detail
+
+        monkeypatch.setitem(sc._BUNDLED_FALLBACK_FAILURES, 'sdlc-review',
+                            {'outcome': sc.BUNDLED_LOAD_ERROR, 'detail': 'PermissionError: index cache is locked'})
+        assert skills_unavailable_detail({'profile': 'reviewer'}, ['sdlc-review']) == (
+            "skill 'sdlc-review' could not be loaded from the install tree: "
+            "PermissionError: index cache is locked")
+
+    def test_not_bundled_says_so_instead_of_blaming_the_profile(self, monkeypatch):
+        from agent import skill_commands as sc
+        from gateway.session_kanban import skills_unavailable_detail
+
+        monkeypatch.setitem(sc._BUNDLED_FALLBACK_FAILURES, 'sdlc-review',
+                            {'outcome': sc.BUNDLED_NOT_BUNDLED, 'detail': 'not present under /install/skills'})
+        detail = skills_unavailable_detail({'profile': 'reviewer'}, ['sdlc-review'])
+        assert detail.startswith("skill 'sdlc-review' not loadable on profile 'reviewer'")
+        assert 'install tree does not ship it' in detail
+
     def test_refusal_is_still_a_value_error_with_the_detail(self):
         """Existing ValueError handlers (turn exit codes) must keep catching it."""
         from gateway.session_kanban import KanbanSkillsUnavailable
         exc = KanbanSkillsUnavailable("skill 'sdlc-review' not loadable on profile 'reviewer'")
         assert isinstance(exc, ValueError)
         assert "sdlc-review" in exc.detail and 'reviewer' in exc.detail
+
+
+class TestLaneFallbackArming:
+    """A frame is a snapshot of the dispatch host's code. A host started before `review_skills`
+    existed sends none, and the lane then refused exactly like a missing skill — the blindness that
+    outlived the committed fallback fix."""
+
+    def test_the_frame_answer_wins_when_it_is_there(self, tmp_path, monkeypatch):
+        from gateway.session_kanban import review_lane_fallbacks_for
+
+        fallbacks, source = review_lane_fallbacks_for(
+            {'review_skills': ['sdlc-review'], 'db': 'unused', 'task_id': 't', 'run_id': 1})
+        assert (fallbacks, source) == (['sdlc-review'], 'frame')
+
+    def test_a_frame_without_the_key_re_derives_the_lane_from_the_board(self, claimed, tmp_path, monkeypatch):
+        from gateway.session_kanban import review_lane_fallbacks_for
+
+        monkeypatch.setattr('hermes_cli.kanban_db._retry_status_for_run', lambda conn, tid, rid: 'review')
+        context = _context(claimed, tmp_path)
+        context['review_skills'] = []
+        context['skills'] = ['sdlc-review']
+        assert review_lane_fallbacks_for(context) == (['sdlc-review'], 'board')
+
+    def test_an_implementation_attempt_gets_no_fallback(self, claimed, tmp_path, monkeypatch):
+        """The re-derivation must not arm the fallback outside the review lane."""
+        from gateway.session_kanban import review_lane_fallbacks_for
+
+        monkeypatch.setattr('hermes_cli.kanban_db._retry_status_for_run', lambda conn, tid, rid: 'ready')
+        context = _context(claimed, tmp_path)
+        context['review_skills'] = []
+        assert review_lane_fallbacks_for(context) == ([], 'none')
+
+    def test_an_unreadable_board_never_changes_the_refusal(self, tmp_path):
+        from gateway.session_kanban import review_lane_fallbacks_for
+
+        assert review_lane_fallbacks_for({'review_skills': [], 'db': str(tmp_path / 'nope.db'),
+                                          'task_id': 't', 'run_id': 1}) == ([], 'none')
+
+    def test_a_refusal_with_no_arming_says_so(self):
+        from gateway.session_kanban import skills_unavailable_detail
+
+        assert skills_unavailable_detail({'profile': 'reviewer'}, ['sdlc-review'],
+                                         fallback_armed=False) == (
+            "skill 'sdlc-review' not loadable on profile 'reviewer' "
+            "(no install-tree fallback was armed for this attempt)")
 
 
 class TestRecordUnavailable:
