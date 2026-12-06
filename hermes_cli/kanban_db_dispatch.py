@@ -1975,9 +1975,12 @@ def _dispatch_lane_task(
         _kbw.set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
     _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
     if lane == "review":
-        # Force-load sdlc-review; the kanban lifecycle is already in every
-        # worker's system prompt via KANBAN_GUIDANCE.
-        claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
+        # Force-load the review skill; the kanban lifecycle is already in every
+        # worker's system prompt via KANBAN_GUIDANCE. The name lives in one place
+        # (hermes_cli/kanban_review_skill.py) so the gateway's own force-add and the
+        # install-tree fallback that keeps a Curator prune from killing the lane cannot drift.
+        from hermes_cli.kanban_review_skill import review_lane_skills
+        claimed.skills = review_lane_skills(claimed.skills)
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:

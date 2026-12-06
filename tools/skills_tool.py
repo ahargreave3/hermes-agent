@@ -679,11 +679,17 @@ def _log_security_warnings(name: str, skill_md: Path, content: str, all_dirs, ac
 
 @_host_skills
 def skill_view(
-    name: str, file_path: str | None = None, task_id: str | None = None, preprocess: bool = True) -> str:
+    name: str, file_path: str | None = None, task_id: str | None = None, preprocess: bool = True,
+    *, roots_override: list[tuple[int, Path]] | None = None) -> str:
     """View a skill (SKILL.md) or a file within its directory, as JSON. ``name`` is a skill name
     or path ("axolotl", "03-fine-tuning/axolotl"); "<plugin>:<skill>" resolves plugin-provided
     skills. ``preprocess`` applies the configured SKILL.md template / inline shell rendering;
-    slash/preload callers render the message themselves."""
+    slash/preload callers render the message themselves.
+
+    *roots_override* replaces the profile's search roots for this ONE lookup — the caller owns
+    the tree it points at (the Kanban review lane's bundled-skill fallback). Every gate still
+    applies: platform, environment, disabled, and the quarantine check.
+    """
     try:
         # Validate before the ':' dispatch so a Windows drive path (C:\skills\foo) can't be
         # reinterpreted as a plugin namespace.
@@ -699,6 +705,8 @@ def skill_view(
         if local_category_name and (lookup_error := skill_lookup_path_error(local_category_name)):
             return _fail(lookup_error, hint=_LOOKUP_HINT)
         roots, active_skills_dir = skill_search_dirs()
+        if roots_override is not None:  # caller-owned tree (bundled fallback); gates below still apply
+            roots = list(roots_override)
         all_dirs = [d for _t, d in roots]
         error, skill_dir, skill_md = locate_skill(name, local_category_name, roots)
         if error is not None:
