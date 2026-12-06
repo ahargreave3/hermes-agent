@@ -336,6 +336,10 @@ _SPECS = [
                   "blocked for a human; 'transient' marks a maybe-flaky failure. "
                   "Repeated same-kind re-blocks after unblock route the task to "
                   "triage to break unblock loops. Omit for a generic block."),
+        _arg("--resolution",
+             help="One sentence: the exact action that unblocks this card, and whose it is. "
+                  "Rendered as 'To unblock' next to the reason. Required by the "
+                  "kanban_block tool for needs_input/capability blocks."),
     ], help="Mark one or more tasks blocked"),
     _cmd("escalate", [
         _TASK_ID,

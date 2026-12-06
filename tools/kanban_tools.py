@@ -466,6 +466,11 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 
+# Kinds that park a card for a HUMAN: without a stated action the card is a dead
+# end, so ``resolution`` is mandatory. A dependency wait derives its resolution
+# from the parent card instead.
+_RESOLUTION_REQUIRED_KINDS = frozenset({"needs_input", "capability"})
+
 
 def _goal_judge_available() -> bool:
     """``judge_goal`` fails open (no auxiliary model -> ``"continue"``), which is
@@ -862,9 +867,14 @@ def _handle_block(args: dict, **kw) -> str:
     reason = _redact(
         _require_text(args, "reason", "reason is required — explain what input you need"))
     kind = args.get("kind")
+    resolution = args.get("resolution")
+    if resolution is not None:
+        resolution = _redact(str(resolution)).strip() or None
     with _board(args.get("board")) as (kb, conn):
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
+        _check(resolution is None or isinstance(resolution, str),
+               "resolution must be a string — one sentence naming the action that unblocks this card")
         # The goal loop treats ANY blocked status as terminal, so kanban_block
         # would be an escape hatch around the completion judge: goal_mode tasks
         # may only block on genuine external blockers.
@@ -881,10 +891,21 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        # needs_input / capability park a card for a HUMAN: without a stated
+        # action the card is a dead end ("no resolution recorded"), which is the
+        # complaint this field answers. A dependency wait derives its resolution
+        # from the parent card, so it is not required there.
+        _check(kind not in _RESOLUTION_REQUIRED_KINDS or resolution,
+               f"kanban_block with kind={kind!r} requires `resolution`: one sentence naming "
+               f"the exact action that unblocks this card and whose it is (e.g. 'Andrew "
+               f"approves the gateway restart, then unblock this card'). Deeper context "
+               f"belongs in kanban_comment.")
+        ok = kb.block_task(conn, tid, reason=reason, kind=kind, resolution=resolution,
+                           expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
-        landed_kind = kb.get_task(conn, tid).block_kind
-        extra: dict = {"block_kind": landed_kind}
+        landed = kb.get_task(conn, tid)
+        landed_kind = landed.block_kind
+        extra: dict = {"block_kind": landed_kind, "resolution": landed.block_resolution}
         if kind == "dependency" and landed_kind != kind:
             # block_task re-kinds a dependency wait that no open parent can satisfy.
             extra["requested_kind"] = kind

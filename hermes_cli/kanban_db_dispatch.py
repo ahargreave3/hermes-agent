@@ -610,7 +610,8 @@ def heartbeat_worker(
     return True
 
 
-def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
+def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None,
+                        board: Optional[str] = None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
     SIGTERM, short grace, then SIGKILL. Emits ``timed_out`` and restores the
@@ -708,6 +709,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
+                board=board,
             )
     return timed_out
 
@@ -1209,7 +1211,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     return sweep
 
 
-def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]:
+def _account_crashes(conn: sqlite3.Connection, crash_details: list,
+                     board: Optional[str] = None) -> list[str]:
     """Count each crash against the breaker; returns the task ids it tripped.
 
     Protocol violations get a BOUNDED violation-only budget independent of
@@ -1254,6 +1257,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                     "protocol_violations": streak,
                     "protocol_violation_limit": violation_limit,
                 },
+                board=board,
             )
         elif dead.terminal_provider:
             # A retry cannot heal a revoked credential or a missing model, so
@@ -1268,6 +1272,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
+                board=board,
             )
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
@@ -1283,6 +1288,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra=extra,
+                board=board,
             )
         if tripped:
             auto_blocked.append(tid)
@@ -1301,7 +1307,8 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
-    auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    auto_blocked = (_account_crashes(conn, sweep.crash_details, board=board)
+                    if sweep.crash_details else [])
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
@@ -1338,6 +1345,70 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     return sweep.crashed
 
 
+def _managed_worker_log_tail(assignee: Optional[str], *, tail_bytes: int = 4000) -> str:
+    """Last bytes of the assignee profile's ``logs/managed-worker.log`` ('' if absent).
+
+    A managed-worker crash's traceback lands in the PROFILE's private log, not the
+    per-task worker log, so the card used to say "managed worker lost" while the
+    ``ValueError`` sat in a file the operator had to know to open. Read only for an
+    explicit managed-worker failure: otherwise that log belongs to other turns and
+    its tracebacks would misattribute a cause.
+    """
+    if not assignee:
+        return ""
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        root = get_default_hermes_root()
+        home = root if assignee == "default" else root / "profiles" / assignee
+        path = home / "logs" / "managed-worker.log"
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
+                fh.readline()  # drop the partial first line
+            return fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _block_record(
+    conn: sqlite3.Connection, task_id: str, *, error: str, board: Optional[str] = None,
+) -> "tuple[str, str, str]":
+    """``(cause, reason, resolution)`` for a card the breaker is about to park.
+
+    The board used to persist only ``last_failure_error``: the dominant message was
+    a CATEGORY the dispatcher observed ("managed worker lost", "Agent crash") and the
+    classified cause sat in the worker's own log. Read that log tail here and store
+    the cause as data — a knowable cause is never reported as "Agent crash".
+    """
+    from hermes_cli import kanban_block_cause as kbc
+
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    assignee = _kb._row_get(row, "assignee") if row is not None else None
+    log_tail = ""
+    try:
+        log_tail = _kb.read_worker_log(task_id, tail_bytes=4000, board=board) or ""
+    except Exception:  # a missing/unreadable log must never block parking the card
+        log_tail = ""
+    diagnosis = kbc.classify_failure(
+        error_text=error, log_tail=log_tail, assignee=assignee, task_id=task_id,
+    )
+    if diagnosis.cause == kbc.CAUSE_UNKNOWN and re.search(
+        r"managed worker lost|managed_worker_failed", error or "", re.I
+    ):
+        profile_tail = _managed_worker_log_tail(assignee)
+        if profile_tail:
+            retry = kbc.classify_failure(
+                error_text=error, log_tail=profile_tail, assignee=assignee, task_id=task_id,
+            )
+            if retry.cause != kbc.CAUSE_UNKNOWN:
+                diagnosis = retry
+    return diagnosis.cause, diagnosis.reason, diagnosis.resolution
+
+
 def _record_task_failure(
     conn: sqlite3.Connection,
     task_id: str,
@@ -1350,6 +1421,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    board: Optional[str] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1422,13 +1494,15 @@ def _record_task_failure(
 
         # Spawn path (release_claim) is still running and also clears claim
         # state; the timeout/crash path already did.
+        cause, block_reason, block_resolution = _block_record(conn, task_id, error=error, board=board)
         conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                if release_claim else "")
-            + "consecutive_failures = ?, last_failure_error = ? "
+            + "consecutive_failures = ?, last_failure_error = ?, "
+            "block_cause = ?, block_reason = ?, block_resolution = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
-            (failures, error, task_id),
+            (failures, error, cause, block_reason, block_resolution, task_id),
         )
         payload = {
             "failures": failures,
@@ -1437,6 +1511,11 @@ def _record_task_failure(
             "error": error,
             "trigger_outcome": outcome,
             "retry_status": retry_status,
+            # The block RECORD: the card renders "Blocked because" / "To unblock"
+            # from these, so the classified cause replaces the bare category.
+            "cause": cause,
+            "reason": block_reason,
+            "resolution": block_resolution,
         }
         run_id = None
         if end_run:
@@ -1967,6 +2046,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            board=board,
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -2005,7 +2085,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, str(exc),
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
-            infrastructure=infrastructure,
+            infrastructure=infrastructure, board=board,
         ):
             result.auto_blocked.append(claimed.id)
         return False
