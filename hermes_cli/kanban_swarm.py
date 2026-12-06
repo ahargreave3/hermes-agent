@@ -25,6 +25,60 @@ from hermes_cli import kanban_db as kb
 
 BLACKBOARD_PREFIX = "[swarm:blackboard] "
 
+# Forced skills the verifier and synthesizer cards carry unless the caller overrides them. Skills
+# are per-profile, so a swarm must not assume its assignee can load these: a profile that archived
+# (or never had) one would create cleanly and then fail closed at run time. Defaults stay here so
+# the v1 topology keeps its behaviour when the swarm's profiles can carry them.
+DEFAULT_VERIFIER_SKILLS: tuple[str, ...] = ("requesting-code-review",)
+DEFAULT_SYNTHESIZER_SKILLS: tuple[str, ...] = ("humanizer",)
+
+
+class SwarmSkillUnavailable(ValueError):
+    """A forced skill cannot be loaded by the profile that would run the card.
+
+    Raised before any card is written, so a refused swarm leaves no partial graph (no root, no
+    workers) behind — the same fail-closed contract ``hermes kanban create`` applies per card.
+    """
+
+
+def _forced_skills(override: Iterable[str] | None, default: Iterable[str]) -> list[str]:
+    """Names to force-load: the caller's list when given (even empty), the default otherwise."""
+    return list(default if override is None else override)
+
+
+def validate_swarm_skills(
+    worker_specs: Iterable[SwarmWorkerSpec],
+    *,
+    verifier_assignee: str,
+    synthesizer_assignee: str,
+    verifier_skills: Iterable[str] | None = None,
+    synthesizer_skills: Iterable[str] | None = None,
+) -> None:
+    """Refuse a swarm whose forced skills its assignees cannot load.
+
+    One check per card that carries forced skills: each worker spec against its own profile, and
+    the verifier/synthesizer cards against the profiles that will run them. Resolution uses
+    :mod:`hermes_cli.kanban_skill_validation`, the same resolver the worker's preload runs, so a
+    swarm that passes here cannot die later with ``kanban_skills_unavailable``.
+    """
+    from hermes_cli import kanban_skill_validation as ksv
+
+    checks: list[tuple[str, Iterable[str], str]] = [
+        (spec.profile, spec.skills, f"worker card {spec.title!r}") for spec in worker_specs
+    ]
+    checks.append(
+        (verifier_assignee, _forced_skills(verifier_skills, DEFAULT_VERIFIER_SKILLS), "verifier card")
+    )
+    checks.append(
+        (synthesizer_assignee,
+         _forced_skills(synthesizer_skills, DEFAULT_SYNTHESIZER_SKILLS),
+         "synthesizer card")
+    )
+    for profile, skills, label in checks:
+        problem = ksv.check_card_skills(profile, skills)
+        if problem:
+            raise SwarmSkillUnavailable(f"{label}: {problem}")
+
 
 @dataclass(frozen=True)
 class SwarmWorkerSpec:
@@ -110,6 +164,8 @@ def create_swarm(
     workers: Iterable[SwarmWorkerSpec],
     verifier_assignee: str,
     synthesizer_assignee: str,
+    verifier_skills: Optional[Iterable[str]] = None,
+    synthesizer_skills: Optional[Iterable[str]] = None,
     root_title: Optional[str] = None,
     verifier_title: str = "Verify swarm outputs",
     synthesizer_title: str = "Synthesize swarm outputs",
@@ -127,6 +183,7 @@ def create_swarm(
         created = _create_swarm_uncommitted(
             conn, goal=goal, workers=workers, verifier_assignee=verifier_assignee,
             synthesizer_assignee=synthesizer_assignee, root_title=root_title,
+            verifier_skills=verifier_skills, synthesizer_skills=synthesizer_skills,
             verifier_title=verifier_title, synthesizer_title=synthesizer_title, tenant=tenant,
             created_by=created_by, workspace_kind=workspace_kind, workspace_path=workspace_path,
             priority=priority, idempotency_key=idempotency_key,
@@ -167,6 +224,7 @@ def _create_swarm_uncommitted(
     verifier_assignee: str, synthesizer_assignee: str, root_title: Optional[str],
     verifier_title: str, synthesizer_title: str, tenant: Optional[str], created_by: str,
     workspace_kind: Optional[str], workspace_path: Optional[str], priority: int, idempotency_key: Optional[str],
+    verifier_skills: Optional[Iterable[str]] = None, synthesizer_skills: Optional[Iterable[str]] = None,
 ) -> SwarmCreated:
     """Create the swarm graph inside the caller's transaction: planning root
     (``blocked`` until the caller activates it), parallel workers, a verifier
@@ -180,6 +238,17 @@ def _create_swarm_uncommitted(
     for i, spec in enumerate(worker_specs, start=1):
         _require_text(spec.profile, f"workers[{i}].profile")
         _require_text(spec.title, f"workers[{i}].title")
+
+    verifier_skills = _forced_skills(verifier_skills, DEFAULT_VERIFIER_SKILLS)
+    synthesizer_skills = _forced_skills(synthesizer_skills, DEFAULT_SYNTHESIZER_SKILLS)
+    # Before the first card is written: a forced skill its assignee cannot load refuses the whole
+    # swarm, so no root and no partial graph is left behind (the txn rolls back regardless, but the
+    # check must not depend on that).
+    validate_swarm_skills(
+        worker_specs,
+        verifier_assignee=verifier_assignee, verifier_skills=verifier_skills,
+        synthesizer_assignee=synthesizer_assignee, synthesizer_skills=synthesizer_skills,
+    )
 
     common = dict(
         created_by=created_by, tenant=tenant,
@@ -235,7 +304,7 @@ def _create_swarm_uncommitted(
         assignee=verifier_assignee,
         parents=worker_ids,
         priority=priority,
-        skills=["requesting-code-review"],
+        skills=verifier_skills or None,
         **common,
     )
     synthesizer = kb.create_task(
@@ -249,7 +318,7 @@ def _create_swarm_uncommitted(
         assignee=synthesizer_assignee,
         parents=[verifier],
         priority=priority,
-        skills=["humanizer"],
+        skills=synthesizer_skills or None,
         **common,
     )
 
