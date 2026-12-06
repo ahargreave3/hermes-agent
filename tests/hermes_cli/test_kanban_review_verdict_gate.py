@@ -237,3 +237,60 @@ def test_tool_surface_leaves_implementer_completions_alone(board, monkeypatch):
         {"task_id": tid, "summary": "shipped it", "metadata": {"tests_run": 3}}))
     assert "error" not in out, out
     assert kb.get_task(board, tid).status == "done"
+
+
+def test_force_cannot_stub_close_a_review_verdict(board):
+    """``--force`` was an escape hatch out of the gate; a verdict has none.
+
+    A forced stub close is precisely the evidence loss the gate prevents, and
+    it was the round-1 review finding on this card.
+    """
+    tid, run_id = _open_review_run(board)
+    msg = _refusal(board, tid, run_id, summary="x", force=True)
+    assert "this is a reviewer verdict" in msg
+    assert "summary is 1 char (<40)" in msg
+    _assert_untouched(board, tid, run_id)
+
+
+def test_force_cannot_close_a_review_verdict_missing_approved(board):
+    tid, run_id = _open_review_run(board)
+    msg = _refusal(board, tid, run_id, summary=GOOD_SUMMARY,
+                   metadata={"verdict": "approved"}, force=True)
+    assert "metadata is missing approved" in msg
+    _assert_untouched(board, tid, run_id)
+
+
+def test_force_still_completes_a_valid_verdict(board):
+    """The gate refuses the shape, not the flag: a real verdict with --force works."""
+    from hermes_cli import kanban_db as kb
+
+    tid, run_id = _open_review_run(
+        board, impl_metadata={"changed_files": ["hermes_cli/kanban_db.py"]})
+    assert kb.complete_task(
+        board, tid, summary=GOOD_SUMMARY, expected_run_id=run_id, force=True,
+        metadata={"verdict": "approved", "approved": True, "commit": HEX40,
+                  "branch": "dev/t_card-work"})
+    assert kb.get_task(board, tid).status == "done"
+
+
+def test_cli_force_flag_cannot_stub_close_a_review_verdict(board, monkeypatch, capsys):
+    """The CLI surface: ``hermes kanban complete --force --summary x`` is refused."""
+    from argparse import Namespace
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban as cli
+
+    tid, run_id = _open_review_run(board)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    rc = cli._cmd_complete(Namespace(
+        task_ids=[tid], summary="x", result=None, metadata=None,
+        force=True, board=None))
+    err = capsys.readouterr()
+    assert rc != 0
+    text = err.out + err.err
+    assert f"cannot complete {tid}" in text
+    assert "this is a reviewer verdict" in text
+    assert "--summary" in text  # names the fix
+    _assert_untouched(board, tid, run_id)
+
