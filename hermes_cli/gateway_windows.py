@@ -1852,6 +1852,10 @@ def _windows_stop_drain_timeout() -> float:
     return max(1.0, min(configured, 30.0))
 
 
+# How long a taskkilled PID gets to actually disappear before its ledger exit is written (or not).
+_KILLED_EXIT_WAIT_S = 5.0
+
+
 def _gateway_pid_identities(pids: list[int]) -> dict[int, int | None]:
     """``{pid: start_time}`` fingerprints, captured BEFORE any drain/wait so a later force-kill can
     detect that the PID was recycled meanwhile."""
@@ -1862,18 +1866,21 @@ def _gateway_pid_identities(pids: list[int]) -> dict[int, int | None]:
     return {pid: get_process_start_time(pid) for pid in pids}
 
 
-def _force_terminate_known_gateway_pids(identities: dict[int, int | None]) -> int:
-    """Force-kill known gateway PIDs without a broad process sweep. ``identities`` maps each PID to
-    the start time observed when it was identified as a gateway (``_gateway_pid_identities``);
-    ``terminate_pid`` refuses the kill when the live process no longer matches. Re-reading the start
-    time here would compare the process with itself and taskkill whatever now owns the PID."""
+def _force_terminate_known_gateway_pids(identities: dict[int, int | None]) -> list[int]:
+    """Force-kill known gateway PIDs without a broad process sweep; returns the PIDs actually killed.
+
+    ``identities`` maps each PID to the start time observed when it was identified as a gateway
+    (``_gateway_pid_identities``); ``terminate_pid`` refuses the kill when the live process no longer
+    matches. Re-reading the start time here would compare the process with itself and taskkill
+    whatever now owns the PID.
+    """
     try:
         from gateway.status import _pid_exists, terminate_pid
     except ImportError:
-        return 0
+        return []
 
     own_pid = os.getpid()
-    killed = 0
+    killed: list[int] = []
     for pid, expected_start_time in identities.items():
         if pid <= 0 or pid == own_pid:
             continue
@@ -1881,7 +1888,7 @@ def _force_terminate_known_gateway_pids(identities: dict[int, int | None]) -> in
             if not _pid_exists(pid):
                 continue
             terminate_pid(pid, force=True, expected_start_time=expected_start_time)
-            killed += 1
+            killed.append(pid)
         except ProcessLookupError:
             continue
         except PermissionError:
@@ -1889,6 +1896,29 @@ def _force_terminate_known_gateway_pids(identities: dict[int, int | None]) -> in
         except OSError as exc:
             print(f"Failed to kill PID {pid}: {exc}")
     return killed
+
+
+def _record_planned_exit_for_killed(pids: list[int]) -> list[int]:
+    """Tell the lifecycle ledger that the PIDs this stop killed exited as a PLANNED stop.
+
+    A drain that hits the grace-period cap ends in this CLI's own hard kill, so the dying process
+    never runs ``mark_exited``: its sentinel stays ``phase=running`` and the next boot reports a
+    deliberate stop as an unclean death — the exact flag the crash notice keys off. Mark only PIDs
+    that are provably gone (the kill is asynchronous at the kernel level), and only ones the
+    ledger's sentinel names, so a recycled PID never vouches for another life.
+    """
+    try:
+        from gateway.lifecycle_ledger import mark_planned_exit
+        from gateway.status import _pid_exists
+    except ImportError:
+        return []
+    marked: list[int] = []
+    for pid in pids:
+        if not poll_until(lambda p=pid: not _pid_exists(p), _KILLED_EXIT_WAIT_S, 0.1):
+            continue
+        if mark_planned_exit(pid):
+            marked.append(pid)
+    return marked
 
 
 def _collect_gateway_stop_pids(primary_pid: int | None = None) -> list[int]:
@@ -1936,7 +1966,8 @@ def stop() -> None:
     killed = _force_terminate_known_gateway_pids(identities)
     if killed:
         stopped_any = True
-        print(f"✓ Killed {killed} gateway process(es)")
+        _record_planned_exit_for_killed(killed)
+        print(f"✓ Killed {len(killed)} gateway process(es)")
     if stopped_any:
         print("✓ Gateway stopped (drained cleanly)" if drained else "✓ Gateway stopped")
     else:
@@ -1954,32 +1985,24 @@ def _wait_for_gateway_absent(timeout_s: float = 30.0, interval_s: float = 0.5) -
     return poll_until(_absent, max(timeout_s, interval_s), interval_s)
 
 
-def _mark_planned_restart() -> None:
-    """Stamp the planned-restart marker once the old gateway is gone, before ``start()``.
-
-    Windows has no SIGUSR1, so ``restart()`` is stop + start: the gateway never runs the in-band
-    restart path that stamps this marker itself, and the next boot would read a plain stop and skip
-    the "Gateway online" home-channel notice.
-
-    Not before ``stop()``: the old process stays alive until its planned-stop watcher notices, and
-    for that window a flapping platform can reconnect, replay the notice and unlink the marker the
-    new process then never finds.
-    """
-    from gateway.restart_notice import write_planned_restart_marker
-    write_planned_restart_marker()
-
-
 def restart() -> None:
     """Stop then start. Waits for the old gateway to be authoritatively gone first; otherwise
     ``start()``'s "already running" guard sees the draining process and no-ops, and nothing
-    replaces it when it exits (a silent outage). Fails loudly on either side."""
+    replaces it when it exits (a silent outage). Fails loudly on either side.
+
+    Deliberate at both ends, so the boot pass says nothing: ``stop()`` consumes the planned-stop
+    marker (no goodbye) and records a clean ledger exit, and the online notice is stamped only for a
+    previous life with no exit path
+    (``gateway/run_notifications_restart.py::_owe_online_notice_after_unclean_exit``).
+    """
     _assert_windows()
 
     stop()
 
     if not _wait_for_gateway_absent(timeout_s=30.0):
         print("⚠ Gateway still present after stop; forcing termination before restart...")
-        _force_terminate_known_gateway_pids(_gateway_pid_identities(_collect_gateway_stop_pids()))
+        killer = _force_terminate_known_gateway_pids(_gateway_pid_identities(_collect_gateway_stop_pids()))
+        _record_planned_exit_for_killed(killer)
         if not _wait_for_gateway_absent(timeout_s=10.0):
             raise RuntimeError(
                 "Gateway process still detected after force kill; refusing to "
@@ -1989,7 +2012,6 @@ def restart() -> None:
     from hermes_cli.gateway import _wait_for_api_server_port_free  # avoid circular init
 
     _wait_for_api_server_port_free()
-    _mark_planned_restart()
     start()
 
     if not _wait_for_gateway_ready(timeout_s=15.0):

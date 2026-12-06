@@ -27,6 +27,9 @@ class GatewayRuntimeInitMixin:
         # boot — launchd fixes it at load — and applied only to signal-driven stops, which are the
         # only stops launchd times. See _load_launchd_exit_timeout().
         self._stop_requested_by_signal = False
+        # Set by the signal handler when the CLI's own planned-stop marker (or SIGINT) made this
+        # stop deliberate: the home-channel goodbye is suppressed (see run_shutdown_home_notice).
+        self._planned_stop_shutdown = False
         self._launchd_exit_timeout_s = self._load_launchd_exit_timeout(self._restart_drain_timeout)
         self._restart_after_turn_timeout = self._load_restart_after_turn_timeout()
         self._cron_drain_timeout = self._load_cron_drain_timeout()

@@ -1565,6 +1565,9 @@ class GatewayStartupMixin:
         # control sleep here once froze every platform).
         # Restart notification, home-channel startup notice, and obligation redelivery all call
         # adapter.send(). Bound them the same way _finish_startup_restore bounds resume turns. See #91969.
+        # Inverted boot notice: only a previous life with NO exit path is announced, and this call is
+        # what stamps the obligation the send below reads (a deliberate stop owes nothing).
+        self._owe_online_notice_after_unclean_exit()
         await self._await_startup_boot_sends(
             planned_restart_notification_pending=_planned_restart_notification_pending(),
         )

@@ -2,8 +2,10 @@
 
 Split out of ``gateway/run_shutdown.py``; bound onto ``GatewayRunner`` via ``GatewayShutdownMixin``.
 The broadcast is the one lifecycle message nobody asked for, so it is the one that must stay quiet when
-a stop is not an outage (a ``--replace`` takeover) and when stops repeat in a loop, and the one that owes
-a "Gateway online" on the next boot once it was delivered.
+a stop is deliberate (a CLI ``stop``/``restart``, an in-chat restart, a ``--replace`` takeover, a quiet
+drain) and when stops repeat in a loop. What a home chat does get told is the case a human cannot see
+for themselves: the next boot announces that the previous life had no exit path at all
+(``gateway/run_notifications_restart.py::_owe_online_notice_after_unclean_exit``).
 """
 
 from __future__ import annotations
@@ -19,24 +21,24 @@ HOME_NOTICE_SENT = "sent"
 HOME_NOTICE_MUTED = "muted"
 
 
-def settle_home_online_notice_debt(runner) -> None:
-    """Make the next boot's "Gateway online" match this stop's "shutting down".
+def settle_home_shutdown_notice(runner) -> None:
+    """Close the books on this stop's home notice.
 
-    A home chat told the gateway is going down is owed the matching "back online", whatever stopped
-    it: a supervisor restart (``systemctl restart``, launchd, Docker) sets no restart flag and the CLI
-    stamps nothing, so the next boot stayed silent after a delivered goodbye. A loop-muted broadcast
-    owes nothing, and drops a marker the CLI already stamped, so the loop stays quiet on both ends.
+    Deliberate stops are silent at both ends now: nothing stamps an owed "Gateway online"
+    here, because the next boot announces only a life that had no exit path
+    (``gateway/run_notifications_restart.py::_owe_online_notice_after_unclean_exit``). What
+    is left is the loop accounting — a goodbye users saw spends one slot of the notice chain
+    before the drain can be cut short — and dropping a stale marker after a loop-muted stop,
+    so a crash loop does not keep a greeting owed forever.
     """
-    from gateway.restart_notice import planned_restart_marker_path, write_planned_restart_marker
+    from gateway.restart_notice import planned_restart_marker_path
     outcome = getattr(runner, "_home_shutdown_notice", None)
     if outcome == HOME_NOTICE_MUTED:
         # Best-effort like the write: an undeletable marker costs one extra notice, never the stop.
         try:
             planned_restart_marker_path().unlink(missing_ok=True)
         except OSError:
-            logger.debug("Could not drop the planned-restart marker after a loop-muted stop", exc_info=True)
-    elif outcome == HOME_NOTICE_SENT and not runner._restart_requested:
-        write_planned_restart_marker()
+            logger.debug("Could not drop the online-notice marker after a loop-muted stop", exc_info=True)
     if outcome == HOME_NOTICE_SENT and getattr(runner, "_home_notice_loop_checked", False):
         # The loop cap counts goodbyes users saw, not stops that tried (a cycle with no adapter up).
         from gateway import restart_loop_guard as rlg
@@ -49,6 +51,9 @@ class GatewayHomeShutdownNoticeMixin:
 
     # Set by the signal handler when SIGTERM is a planned ``--replace`` takeover (gateway/run_bootstrap.py).
     _planned_takeover_shutdown: bool = False
+    # Set by the signal handler when the stop is the CLI's own planned ``stop``/``restart``
+    # (``.gateway-planned-stop.json`` consumed, or SIGINT): deliberate, so no goodbye either.
+    _planned_stop_shutdown: bool = False
     _home_shutdown_notice: Optional[str] = None
     _home_notice_loop_checked: bool = False  # this stop was linked into the notice chain
 
@@ -70,6 +75,12 @@ class GatewayHomeShutdownNoticeMixin:
         if self._planned_takeover_shutdown:
             # Another gateway is taking this home over: the service never went away.
             return "planned --replace takeover"
+        if getattr(self, "_planned_stop_shutdown", False):
+            # `hermes gateway stop|restart` is a deliberate stop: no chat is left without a
+            # gateway, and the next boot stays quiet too (the marker that owes an online
+            # notice is only written for a life with no exit path). Per-session pings,
+            # the drain skip, the takeover skip and the loop cap are all unaffected.
+            return "CLI planned stop"
         # A quiet drain (routine fleet auto-update) suppresses ONLY the home-channel broadcast; per-session
         # pings stay. Current-epoch marker only; a failing check fails toward the louder behaviour.
         from gateway.run_shutdown import _log_suppressed

@@ -88,17 +88,15 @@ def host_scope_for_all_verb(owner):
 
 @contextmanager
 def restart_all_verb_scope(owner):
-    """``host_scope_for_all_verb`` plus the owed online notice: ``restart --all`` restarts the host.
+    """``host_scope_for_all_verb`` only: a deliberate ``restart --all`` owes no online notice.
 
-    The verb stops the host with a service call or a SIGTERM, so the old process never runs the
-    in-band restart path that stamps the planned-restart marker; without it the next boot reads a
-    plain stop and every home channel stays silent — #142515's gap, on every OS. Yields the stamp
-    for the caller to run once the old host is gone and before the start: a marker written while the
-    old host still drains can be replayed and unlinked by it, and the new host then boots silent.
+    Both ends of a deliberate restart are silent now — the goodbye is suppressed on the CLI
+    planned-stop path and the "online" notice is stamped only for a previous life that had no
+    exit path — so the verb no longer stamps ``.restart_pending.json`` once the old host is gone.
+    That stamp was what made every operator restart cost a home-channel message it did not need.
     """
-    from gateway.restart_notice import write_planned_restart_marker
     with host_scope_for_all_verb(owner):
-        yield write_planned_restart_marker
+        yield
 
 
 def profile_lifecycle(command: str, args) -> bool:

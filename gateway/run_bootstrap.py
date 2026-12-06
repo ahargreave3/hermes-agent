@@ -247,6 +247,9 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             runner._planned_takeover_shutdown = True
             logger.info("Received %s as a planned --replace takeover — exiting cleanly", sig_name or "SIGTERM")
         elif planned_stop:
+            # Deliberate `hermes gateway stop|restart` (or Ctrl+C): the home channels are told
+            # nothing at either end — see _home_shutdown_broadcast_skip_reason.
+            runner._planned_stop_shutdown = True
             logger.info("Received %s as a planned gateway stop — exiting cleanly", sig_name or "SIGTERM/SIGINT")
         else:
             # Mirrored onto the runner so _stop_impl suppresses the gateway_state=stopped persist for

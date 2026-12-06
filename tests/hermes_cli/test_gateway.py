@@ -611,7 +611,7 @@ class TestStopProfileGateway:
         monkeypatch.setattr(
             gateway_windows,
             "_force_terminate_known_gateway_pids",
-            lambda pids: calls.append(("force", pids)),
+            lambda pids: calls.append(("force", pids)) or [],
         )
         monkeypatch.setattr(gateway.os, "kill", lambda *_: calls.append(("kill",)))
         monkeypatch.setattr("gateway.status._pid_exists", lambda target: False)
