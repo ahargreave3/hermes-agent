@@ -189,7 +189,10 @@ _SPECS = [
         _arg("--skill", action="append", default=[], dest="skills",
              help="Skill to force-load into the worker (repeatable). The kanban "
                   "lifecycle is already injected automatically. Example: --skill "
-                  "translation --skill github-code-review"),
+                  "translation --skill github-code-review. Skills are per-profile: the "
+                  "name is resolved against the ASSIGNEE profile and creation is refused "
+                  "if that profile cannot load it (a skill installed under 'default' is "
+                  "invisible to a named profile)."),
         _arg("--max-retries", type=int, metavar="N",
              help="Per-task override for the consecutive-failure "
                   f"circuit breaker. Trip on the Nth failure — e.g. --max-retries 1 blocks on the "

@@ -140,6 +140,30 @@ def _error_snippet(last_err) -> str:
     return err_text[:500] + ("…" if len(err_text) > 500 else "") if err_text else ""
 
 
+SKILL_UNAVAILABLE_MARKER = "kanban_skills_unavailable"
+
+
+def _skill_unavailable_text(*texts) -> Optional[str]:
+    """The skill-unavailable sentence carried by a failure's error/output text, or None.
+
+    A worker whose card forced a skill this profile cannot load fails closed before its first
+    model call; its ``last_output`` (quoted into ``last_failure_error``) starts with the marker.
+    The live gateway's fail-closed path also stamps the plain detail ("skill 'x' not loadable on
+    profile 'dev' …"), so that wording counts too. Recognising either lets the block diagnostic say
+    WHY instead of "Agent crashed".
+    """
+    for text in texts:
+        blob = str(text or "")
+        idx = blob.find(SKILL_UNAVAILABLE_MARKER)
+        if idx != -1:
+            found = blob[idx:].strip().strip("'\"")
+            return found[:500]
+        for line in blob.splitlines():
+            if "not loadable on profile" in line:
+                return line.strip().strip("'\"")[:500]
+    return None
+
+
 def _active_hallucination_events(events: Iterable[Any], kind: str) -> list[Any]:
     """Events of ``kind`` with no ``completed``/``edited`` event strictly after
     them. Requires id-sorted (arrival-order) input, which the DB provides."""
@@ -413,6 +437,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     severity = "critical" if failures >= threshold * 2 else "error"
     err_snippet = _error_snippet(last_err)
     outcome_label = _OUTCOME_LABELS.get(most_recent_outcome or "", "failure")
+    skill_issue = _skill_unavailable_text(last_err)
     if terminal_trip:
         title = "Provider rejected this profile's credential or model — blocked after one attempt"
         detail = (
@@ -420,6 +445,18 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
             f"API key, model not found), so the dispatcher blocked the task instead of spending the "
             f"{failure_limit}-attempt retry budget on it. Full last error:\n\n{err_snippet}\n\n"
             f"Fix the assignee profile's provider credentials/model, then unblock the task."
+        )
+    elif skill_issue:
+        # The worker refused to run without a skill the card forced and this profile cannot load:
+        # name that, not "the agent crashed".
+        title = (f"Worker cannot load this card's skill on profile '{assignee or '?'}' — "
+                 f"blocked after {failures} failed attempt{'s' if failures != 1 else ''}")
+        detail = (
+            f"The worker failed closed before its first model call because a skill the card forced "
+            f"is not loadable on the assignee profile:\n\n{skill_issue}\n\n"
+            f"This is not a model or credential failure. Skills are per-profile: install the skill "
+            f"for '{assignee}' (its skills live under <hermes home>/profiles/{assignee}/skills) or "
+            f"clear the card's skills, then unblock the task."
         )
     elif err_snippet:
         title = f"Agent {outcome_label} x{failures}: {err_snippet.splitlines()[0][:160]}"
@@ -445,6 +482,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
             "last_error": last_err,
             "failure_threshold": threshold,
             "failure_limit": failure_limit,
+            "skill_unavailable": skill_issue,
         },
     )]
 
@@ -487,7 +525,18 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     severity = "critical" if consecutive >= threshold * 2 else "error"
     # Error up-front so operators see WHAT broke without opening the logs.
     err_snippet = _error_snippet(last_err)
-    if err_snippet:
+    skill_issue = _skill_unavailable_text(last_err)
+    assignee = _task_field(task, "assignee")
+    if skill_issue:
+        title = (f"Worker cannot load this card's skill on profile '{assignee or '?'}' — "
+                 f"{consecutive} consecutive crashes")
+        detail = (
+            f"The last {consecutive} runs ended with outcome=crashed, all before the first model "
+            f"call: a skill the card forced is not loadable on the assignee profile.\n\n"
+            f"{skill_issue}\n\nSkills are per-profile: install the skill for '{assignee}' or clear "
+            f"the card's skills, then reclaim or unblock the task."
+        )
+    elif err_snippet:
         title = f"Agent crashed {consecutive}x: {err_snippet.splitlines()[0][:160]}"
         detail = (
             f"The last {consecutive} runs ended with outcome=crashed. "
