@@ -228,6 +228,15 @@ _SPECS = [
              help="Parallel worker card (repeatable)"),
         _arg("--verifier", required=True, help="Verifier profile"),
         _arg("--synthesizer", required=True, help="Synthesizer/writer profile"),
+        _arg("--verifier-skill", action="append", default=None, dest="verifier_skills", metavar="SKILL",
+             help="Skill to force-load on the verifier card (repeatable; default: "
+                  "requesting-code-review). Resolved against the --verifier profile and refused "
+                  "when that profile cannot load it"),
+        _arg("--synthesizer-skill", action="append", default=None, dest="synthesizer_skills",
+             metavar="SKILL",
+             help="Skill to force-load on the synthesizer card (repeatable; default: humanizer). "
+                  "Resolved against the --synthesizer profile and refused when that profile cannot "
+                  "load it"),
         _TENANT,
         _PRIORITY,
         _arg("--created-by", help="Creator/anchor profile"),
