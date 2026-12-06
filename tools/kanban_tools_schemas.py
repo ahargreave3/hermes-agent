@@ -54,7 +54,10 @@ KANBAN_SHOW_SCHEMA = _schema(
         "It also carries the title and recent events. Use this to (re)orient yourself before "
         "starting work, especially on retries. The response includes a "
         "pre-formatted ``worker_context`` string suitable for inclusion "
-        "verbatim in your reasoning. Outside a dispatcher-spawned worker "
+        "verbatim in your reasoning. A blocked card also carries ``block_cause``, "
+        "``block_reason``, ``block_resolution`` and a rendered ``block_view`` "
+        "(what stopped it / the action that unblocks it) — never re-derive those "
+        "from the failure text. Outside a dispatcher-spawned worker "
         "there is no default task: a bare call returns a pointer to "
         "``kanban_list`` instead of task state."
     ),

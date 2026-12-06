@@ -140,10 +140,17 @@ def test_block_task_rejects_an_unknown_cause(kanban_home):
 
 
 def test_legacy_card_with_null_resolution_renders_no_resolution_recorded(kanban_home):
-    """The six existing cards predate the record: never an empty row."""
+    """The six existing cards predate the record: never an empty row.
+
+    New blocks always store a derived resolution (``block_task``), so the legacy
+    shape is written directly — the card on disk before this field existed.
+    """
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="legacy", assignee="dev")
         assert kb.block_task(conn, tid, reason="waiting on a human", kind="transient")
+        conn.execute(
+            "UPDATE tasks SET block_cause = NULL, block_resolution = NULL WHERE id = ?", (tid,))
+        conn.commit()
         task = kb.get_task(conn, tid)
         assert task.block_resolution is None
         view = kbc_block.block_view(
@@ -153,6 +160,54 @@ def test_legacy_card_with_null_resolution_renders_no_resolution_recorded(kanban_
         )
     assert view.reason == "waiting on a human"
     assert view.resolution == kbc_block.NO_RESOLUTION
+
+
+def test_block_task_derives_a_resolution_for_every_new_block(kanban_home):
+    """No writer can park a card that renders "To unblock: no resolution recorded".
+
+    The CLI enforces ``--resolution`` for needs_input/capability; every other
+    writer (dashboard drag, goal-loop callbacks, direct ``block_task``) lands here.
+    """
+    with kbc.connect() as conn:
+        needs_input = kb.create_task(conn, title="ask", assignee="dev")
+        assert kb.block_task(conn, needs_input, reason="Which schema wins?", kind="needs_input")
+        capability = kb.create_task(conn, title="access", assignee="dev")
+        assert kb.block_task(conn, capability, reason="No VPN route to the fleet", kind="capability")
+        untyped = kb.create_task(conn, title="plain", assignee="dev")
+        assert kb.block_task(conn, untyped, reason="something broke")
+        parent = kb.create_task(conn, title="parent work", assignee="dev")
+        child = kb.create_task(conn, title="child work", assignee="dev", parents=[parent])
+        # A gated child sits in ``todo``; block_task only moves running/ready cards,
+        # and a dependency wait's resolution is derived from its parents.
+        assert kb.get_task(conn, child).status == "todo"
+        dependency = kbc_block.derived_resolution(
+            "dependency", task_id=child, parents=kb._open_parent_names(conn, child))
+        stored = {
+            tid: (kb.get_task(conn, tid).block_kind, kb.get_task(conn, tid).block_resolution)
+            for tid in (needs_input, capability, untyped)
+        }
+    for tid, (kind, resolution) in stored.items():
+        assert resolution and resolution != kbc_block.NO_RESOLUTION, (tid, kind)
+        assert f"hermes kanban unblock {tid}" in resolution
+    assert "question" in (stored[needs_input][1] or "")
+    assert "grants the missing access" in (stored[capability][1] or "")
+    # A dependency wait names the parent it is waiting on, not the human.
+    assert parent in dependency and "promotes automatically" in dependency
+
+
+def test_a_long_question_is_clipped_at_a_sentence_boundary():
+    question = ("Should Phase 7 rename the tasks table while the gateway holds SQLite handles? "
+                "Context: the rename needs an exclusive lock and the gateway holds handles for "
+                "the whole turn, so every writer would stall for minutes at a time. The "
+                "alternative is a copy-and-swap that needs a second read of the same rows and "
+                "a rewrite of every query that names the table, which is a much larger diff "
+                "than the rename itself and cannot land in the same release.")
+    view = kbc_block.block_view(task_id="t_long", block_reason=question, block_resolution="x")
+    # Clipped inside the budget, at a sentence end, never mid-word.
+    assert len(view.reason) <= 240
+    assert question.startswith(view.reason)
+    assert view.reason[-1] in ".?!…"
+    assert "copy-and-swap" not in view.reason
 
 
 def test_legacy_escalation_reason_renders_the_question_first():

@@ -471,71 +471,26 @@ def _print_section(title: str, lines) -> None:
         print(line)
 
 
-def _event_payload(event) -> dict:
-    """A ``task_events.payload`` row as a dict ({} when absent/unparseable)."""
-    raw = getattr(event, "payload", None)
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw) if isinstance(raw, str) else raw
-    except (TypeError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _block_event_context(events) -> tuple[Optional[str], Optional[dict]]:
     """``(last block reason, escalation evidence)`` for a card's events.
 
     Legacy cards persisted no block record on ``tasks``: the reason lives on the
     ``blocked``/``gave_up`` event and an escalation's question on ``escalated``.
     Reading them is what lets a card parked before the record existed still render
-    "Blocked because" / "To unblock" instead of an empty row.
+    "Blocked because" / "To unblock" instead of an empty row. The scan is shared
+    with the dashboard and the tool surface (``kanban_block_cause``) so three
+    surfaces cannot drift on what a blocked card says.
     """
-    last_reason: Optional[str] = None
-    escalation: Optional[dict] = None
-    for event in events or ():
-        kind = getattr(event, "kind", "")
-        if kind not in ("blocked", "block_loop_detected", "gave_up", "escalated"):
-            continue
-        payload = _event_payload(event)
-        if payload.get("reason"):
-            last_reason = str(payload["reason"])
-        if payload.get("question"):
-            escalation = payload
-    return last_reason, escalation
+    from hermes_cli import kanban_block_cause as kbc_block
+
+    return kbc_block.block_event_context(events)
 
 
-def _print_block_record(task, events) -> None:
+def _print_block_record(task, events, board: Optional[str] = None) -> None:
     """The two lines a blocked card must answer: what stopped it, what unblocks it."""
     from hermes_cli import kanban_block_cause as kbc_block
 
-    last_reason, escalation = _block_event_context(events)
-    # A card parked before the record existed stored only the dispatcher CATEGORY
-    # ("Agent crash", "managed worker lost"). Read its worker log here — at render
-    # time, once — so the reader gets the classified cause without opening a file.
-    log_tail = ""
-    if not (task.block_reason or task.block_resolution) and task.last_failure_error:
-        try:
-            log_tail = kb.read_worker_log(task.id, tail_bytes=4000) or ""
-        except OSError:
-            log_tail = ""
-    view = kbc_block.block_view(
-        task_id=task.id, block_cause=task.block_cause, block_reason=task.block_reason,
-        block_resolution=task.block_resolution, block_kind=task.block_kind,
-        error_text=task.last_failure_error, log_tail=log_tail, assignee=task.assignee,
-        last_block_reason=last_reason, escalation=escalation,
-    )
-    error = (task.last_failure_error or "").lower()
-    if view.cause == kbc_block.CAUSE_UNKNOWN and "managed worker" in error:
-        profile_tail = kbd._managed_worker_log_tail(task.assignee)
-        if profile_tail:
-            view = kbc_block.block_view(
-                task_id=task.id, block_cause=task.block_cause, block_reason=task.block_reason,
-                block_resolution=task.block_resolution, block_kind=task.block_kind,
-                error_text=task.last_failure_error,
-                log_tail="\n".join(part for part in (log_tail, profile_tail) if part),
-                assignee=task.assignee, last_block_reason=last_reason, escalation=escalation,
-            )
+    view = kbc_block.block_view_for_task(task, events, board=board)
     print()
     print(f"  Blocked because: {view.reason}")
     print(f"  To unblock:      {view.resolution}")
@@ -1060,6 +1015,15 @@ def _cmd_block(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     kind = getattr(args, "kind", None)
     resolution = _stripped_or_none(getattr(args, "resolution", None))
+    # needs_input / capability park a card for a HUMAN: the resolution IS the card.
+    # Enforced here (operator-facing) and derived in ``block_task`` (every other
+    # writer: dashboard drag, goal-loop callbacks), so the "To unblock: no
+    # resolution recorded" dead end is unreachable from either side.
+    if kind in ("needs_input", "capability") and not resolution:
+        return _err(
+            f"kanban block --kind {kind} requires --resolution: one sentence naming the exact "
+            f"action that unblocks this card and whose it is, e.g. "
+            f"--resolution 'Andrew approves the gateway restart, then unblock this card'", 2)
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
@@ -1077,8 +1041,9 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
                            else "orchestration attention needed")
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
-            if resolution:
-                return f"Blocked {tid}{suffix}\n  To unblock: {resolution}"
+            unblock = landed.block_resolution if landed else resolution
+            if unblock:
+                return f"Blocked {tid}{suffix}\n  To unblock: {unblock}"
             return f"Blocked {tid}{suffix}"
 
         op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(

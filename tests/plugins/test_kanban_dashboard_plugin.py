@@ -1365,3 +1365,57 @@ def test_ws_events_for_archived_board_does_not_recreate_it(tmp_path, monkeypatch
         "/api/plugins/kanban/events?token=secret-xyz&board=alive"
     ) as ws:
         assert ws is not None
+
+
+# ---------------------------------------------------------------------------
+# Blocked card record ("Blocked because" / "To unblock")
+# ---------------------------------------------------------------------------
+
+def _block_card(client, **payload):
+    task = client.post("/api/plugins/kanban/tasks", json={"title": "blocked card"}).json()["task"]
+    body = {"status": "blocked", **payload}
+    response = client.patch(f"/api/plugins/kanban/tasks/{task['id']}", json=body)
+    assert response.status_code == 200, response.text
+    return task["id"]
+
+
+def test_task_detail_ships_the_rendered_block_record(client):
+    """The drawer is what Andrew opens: it must carry both lines, not a status."""
+    tid = _block_card(
+        client, block_reason="the SSH key for the fleet host is missing",
+        block_kind="capability",
+        block_resolution="Andrew adds the key, then a human runs the unblock verb")
+    detail = client.get(f"/api/plugins/kanban/tasks/{tid}").json()["task"]
+    view = detail["block_view"]
+    assert view["reason"] == "the SSH key for the fleet host is missing"
+    assert view["resolution"] == "Andrew adds the key, then a human runs the unblock verb"
+    assert view["recorded"] is True
+
+
+def test_a_dashboard_block_without_a_resolution_still_gets_one(client):
+    """Drag-to-blocked sends no resolution; the kernel derives it, so the card can
+    never render "To unblock: no resolution recorded"."""
+    tid = _block_card(client, block_reason="Which schema wins?", block_kind="needs_input")
+    with kbc.connect() as conn:
+        stored = kb.get_task(conn, tid).block_resolution
+    assert stored and stored != "no resolution recorded"
+    assert f"hermes kanban unblock {tid}" in stored
+    detail = client.get(f"/api/plugins/kanban/tasks/{tid}").json()["task"]
+    assert detail["block_view"]["resolution"] == stored
+
+
+def test_board_cards_carry_the_block_record(client):
+    tid = _block_card(
+        client, block_reason="waiting on the credential", block_kind="capability",
+        block_resolution="Andrew supplies it, then unblocks the card")
+    board = client.get("/api/plugins/kanban/board").json()
+    blocked = next(col for col in board["columns"] if col["name"] == "blocked")
+    card = next(t for t in blocked["tasks"] if t["id"] == tid)
+    assert card["block_view"]["reason"] == "waiting on the credential"
+    assert card["block_view"]["resolution"] == "Andrew supplies it, then unblocks the card"
+
+
+def test_an_unblocked_card_has_no_block_record(client):
+    task = client.post("/api/plugins/kanban/tasks", json={"title": "fine"}).json()["task"]
+    detail = client.get(f"/api/plugins/kanban/tasks/{task['id']}").json()["task"]
+    assert detail["block_view"] is None

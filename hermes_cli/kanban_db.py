@@ -31,7 +31,7 @@ from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import project_from_source_task
-from hermes_cli.kanban_block_cause import BLOCK_CAUSES
+from hermes_cli.kanban_block_cause import BLOCK_CAUSES, derived_resolution
 from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -3152,6 +3152,18 @@ def edit_task(
     return True
 
 
+def _open_parent_names(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """``"<id> (<title>)"`` for every parent still holding this card open."""
+    rows = conn.execute(
+        "SELECT l.parent_id, t.title FROM task_links l "
+        "JOIN tasks t ON t.id = l.parent_id "
+        "WHERE l.child_id = ? AND t.status NOT IN ('done', 'archived') "
+        "ORDER BY l.parent_id",
+        (task_id,),
+    ).fetchall()
+    return [f"{row[0]} ({row[1]})" if row[1] else str(row[0]) for row in rows]
+
+
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
@@ -3182,6 +3194,12 @@ def block_task(
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
     if cause is not None and cause not in BLOCK_CAUSES:
         raise ValueError(f"block cause must be one of {sorted(BLOCK_CAUSES)} or None")
+    # A block with no stated resolution is the dead end this field exists to
+    # remove. Every writer funnels through here (CLI, dashboard drag, goal-loop
+    # callback, tool), so deriving the one-sentence action from the kind means no
+    # NEW card can render "To unblock: no resolution recorded" (legacy NULL rows
+    # are left alone and classified at render time).
+    resolution_derived = resolution is None
     with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
@@ -3198,6 +3216,8 @@ def block_task(
         if cur_row["status"] == "blocked":
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
+            if resolution_derived:
+                resolution = derived_resolution(kind, task_id=task_id)
             classified = conn.execute(
                 "UPDATE tasks SET block_kind = ?, block_recurrences = 1, "
                 "block_cause = COALESCE(?, block_cause), "
@@ -3224,6 +3244,9 @@ def block_task(
         if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
+        if resolution_derived:
+            resolution = derived_resolution(
+                kind, task_id=task_id, parents=_open_parent_names(conn, task_id))
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),

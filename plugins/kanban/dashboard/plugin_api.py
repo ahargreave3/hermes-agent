@@ -189,7 +189,30 @@ def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
     # Start of the current task_runs row (``tasks.started_at`` is the FIRST-EVER
     # start; after a retry the run clock must tick from the fresh run).
     d["current_run_started_at"] = current_run_started_at
+    # "Blocked because" / "To unblock" for a blocked card. Without this the board
+    # showed only the dispatcher's category ("Agent crash x2"), which is the
+    # complaint this field answers.
+    d["block_view"] = _stored_block_view(task)
     return d
+
+
+def _stored_block_view(task: kanban_db.Task) -> Optional[dict[str, Any]]:
+    """The block record a card carries on ``tasks`` itself, as the drawer/card shape.
+
+    Stored-record only: the board list must not read worker logs per card. The
+    card detail endpoint re-renders through ``kanban_block_cause.block_view_dict``
+    with that card's events, so a legacy card (NULL record) still gets its cause
+    and next action there.
+    """
+    if task.status != "blocked" or not (task.block_reason or task.block_resolution):
+        return None
+    from hermes_cli import kanban_block_cause as kbc_block
+
+    view = kbc_block.block_view(
+        task_id=task.id, block_cause=task.block_cause, block_reason=task.block_reason,
+        block_resolution=task.block_resolution, block_kind=task.block_kind)
+    return {"cause": view.cause, "reason": view.reason, "resolution": view.resolution,
+            "recorded": view.recorded}
 
 
 def _attachment_dict(a: kanban_db.Attachment) -> dict[str, Any]:
@@ -398,10 +421,18 @@ def get_task(
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
         _attach_diagnostics(task_d, _compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
+        events = kanban_db.list_events(conn, task_id)
+        if task.status == "blocked":
+            # Full render: stored record first, then the card's own events, then a
+            # classification of the stored failure (the drawer may read the worker
+            # log; the board list must not, hence the two paths).
+            from hermes_cli import kanban_block_cause as kbc_block
+
+            task_d["block_view"] = kbc_block.block_view_dict(task, events, board=board)
         return {
             "task": task_d,
             "comments": [asdict(c) for c in kanban_db.list_comments(conn, task_id)],
-            "events": [asdict(e) for e in kanban_db.list_events(conn, task_id)],
+            "events": [asdict(e) for e in events],
             "attachments": [_attachment_dict(a) for a in kanban_db.list_attachments(conn, task_id)],
             "links": links,
             "link_tasks": _link_tasks(conn, links),
@@ -540,6 +571,10 @@ class UpdateTaskBody(BaseModel):
     body: Optional[str] = None
     result: Optional[str] = None
     block_reason: Optional[str] = None
+    # ``block_kind``/``block_resolution`` are the structured half of a block: the
+    # kind routes it, the resolution is the one-sentence action a human reads.
+    block_kind: Optional[str] = None
+    block_resolution: Optional[str] = None
     # Handoff fields forwarded to complete_task on -> 'done' (parity with ``hermes kanban complete``).
     summary: Optional[str] = None
     metadata: Optional[dict] = None
@@ -596,7 +631,9 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
 _STATUS_HANDLERS: dict[str, Any] = {
     "done": lambda conn, tid, p: kanban_db.complete_task(
         conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
-    "blocked": lambda conn, tid, p: kanban_db.block_task(conn, tid, reason=getattr(p, "block_reason", None)),
+    "blocked": lambda conn, tid, p: kanban_db.block_task(
+        conn, tid, reason=getattr(p, "block_reason", None),
+        kind=getattr(p, "block_kind", None), resolution=getattr(p, "block_resolution", None)),
     "scheduled": lambda conn, tid, p: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
     "review": lambda conn, tid, p: kanban_db.request_review(
         conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
