@@ -36,6 +36,7 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
+from hermes_cli import kanban_skill_validation as ksv
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 
 log = logging.getLogger(__name__)
@@ -436,6 +437,13 @@ class CreateTaskBody(BaseModel):
 
 @router.post("/tasks")
 def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
+    # A forced skill the ASSIGNEE profile cannot load is refused HERE, in the same shape
+    # `kanban create` prints: create used to accept it and the worker then died rc=1 with an empty
+    # log. Validated before the connection opens, so a refusal cannot write a card. Unassigned
+    # cards and `plugin:skill` identifiers resolve through ``check_card_skills`` unchanged.
+    problem = ksv.check_card_skills(payload.assignee, payload.skills)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
     with _board_conn(board) as (board, conn), _value_error_400():
         # CreateTaskBody field names match create_task's keyword parameters.
         task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **payload.model_dump())
@@ -1522,7 +1530,13 @@ async def export_board_endpoint(slug: str, body: ExportBoardBody):
 
 @router.post("/boards/import")
 async def import_board_endpoint(body: ImportBoardBody):
-    """Import a board archive as a NEW board; return the landed board."""
+    """Import a board archive as a NEW board; return the landed board.
+
+    Deliberately NOT skill-validated: an import is a whole-board restore and must reproduce the
+    archive verbatim. Refusing it because this host lacks a profile's skill would make a backup
+    unrestorable before those profiles are provisioned; the per-card run-time refusal still names
+    the skill and profile when a worker is dispatched.
+    """
     from hermes_cli import kanban_transfer
 
     archive = (body.archive or "").strip()
