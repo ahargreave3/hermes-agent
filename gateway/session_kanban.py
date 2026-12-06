@@ -609,7 +609,14 @@ def _run_task_turns(agent, frame, history, context):
             return kb.goal_run_status(conn, context['task_id'], context['run_id'])
     def block(reason):
         with connect_closing() as conn:
-            kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
+            kb.block_task(
+                conn, context['task_id'], reason=reason, expected_run_id=context['run_id'],
+                # The goal loop blocks for a human on one of three verdicts; state the
+                # action once here so the card never renders "no resolution recorded".
+                resolution=(
+                    "a human reviews the goal-loop verdict above and either finishes this card "
+                    f"by hand or raises its turn budget, then runs "
+                    f"`hermes kanban unblock {context['task_id']}`"))
     def turn(prompt):
         nonlocal result
         result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),

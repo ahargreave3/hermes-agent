@@ -1609,3 +1609,51 @@
 .hermes-kanban-trash-label {
   font-weight: 500;
 }
+
+/* Blocked card record: "Blocked because" / "To unblock" (the card that was
+   filed for saying only "Agent crash"). */
+.hermes-kanban-block-record {
+  border-left: 3px solid var(--color-destructive, #d14a4a);
+  padding-left: 0.6rem;
+}
+
+.hermes-kanban-block-line {
+  display: flex;
+  gap: 0.35rem;
+  align-items: baseline;
+  font-size: 0.85rem;
+  line-height: 1.35;
+  margin-bottom: 0.25rem;
+}
+
+.hermes-kanban-block-label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.hermes-kanban-block-value {
+  overflow-wrap: anywhere;
+}
+
+.hermes-kanban-block-cause {
+  font-size: 0.72rem;
+  color: var(--color-muted-foreground);
+}
+
+.hermes-kanban-card-block {
+  margin: 0.2rem 0 0.35rem;
+  padding: 0.25rem 0.4rem;
+  border-left: 2px solid var(--color-destructive, #d14a4a);
+  font-size: 0.72rem;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.hermes-kanban-card-block-label {
+  font-weight: 600;
+}
+
+.hermes-kanban-card-block-resolution {
+  color: var(--color-muted-foreground);
+  margin-top: 0.15rem;
+}

@@ -427,6 +427,14 @@ attempt's worker-log tail (and, for a managed-worker loss, the profile's
 enum as `block_cause` alongside the reason and resolution. Cards blocked before
 this record existed render as "no resolution recorded" rather than an empty row.
 
+The same two lines render on the dashboard (the blocked card and its drawer) and
+in `kanban_show`, which also returns the raw `block_cause` / `block_reason` /
+`block_resolution` fields. Every block writer funnels through `block_task`, so a
+card blocked from the dashboard (drag to Blocked) or by a goal-loop callback gets
+a derived resolution even when the caller states none; the CLI additionally
+refuses `--kind needs_input` / `--kind capability` without `--resolution` so an
+operator is told to state the action rather than parking a dead end.
+
 :::note Where an unblocked task lands
 `unblock` restores the safe source phase: **`review`** for reviewer-origin work
 whose parents are complete, **`ready`** for implementation work whose parents
@@ -1010,6 +1018,7 @@ hermes kanban comment <id> "<text>" [--author NAME]
 
 # Bulk verbs — accept multiple ids:
 hermes kanban complete <id>... [--result "..."] [--force]
+# Blocking — --resolution required with --kind needs_input|capability
 hermes kanban block <id> "<reason>" [--resolution "<next action>"] [--ids <id>...]
 hermes kanban unblock <id>...
 hermes kanban archive <id>...

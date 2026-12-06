@@ -1592,3 +1592,25 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+def test_show_reports_the_block_record_and_the_two_lines(worker_env):
+    """A blocked card read through the tool surface answers "Blocked because" /
+    "To unblock" — the record fields AND the rendered pair, not just a status."""
+    from tools import kanban_tools as kt
+
+    reason = "the SSH key for the fleet host is missing"
+    resolution = "Andrew adds the key, then a human runs the unblock verb on this card"
+    blocked = json.loads(kt._handle_block({
+        "reason": reason, "kind": "capability", "resolution": resolution,
+    }))
+    assert blocked.get("ok"), blocked
+
+    show = json.loads(kt._handle_show({}))
+    task = show["task"]
+    assert task["block_kind"] == "capability"
+    assert task["block_reason"] == reason
+    assert task["block_resolution"] == resolution
+    assert show["block_view"]["reason"] == reason
+    assert show["block_view"]["resolution"] == resolution
+    assert show["block_view"]["recorded"] is True

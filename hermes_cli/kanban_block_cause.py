@@ -22,9 +22,10 @@ is one sentence naming the exact action and whose it is.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 # Stable enum: persisted on ``tasks.block_cause`` and safe to switch on.
 CAUSE_SKILL_UNAVAILABLE = "skill_unavailable"
@@ -76,14 +77,25 @@ class BlockView:
     recorded: bool = False
 
 
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+
+
 def _sentence(text: Optional[str], limit: int = 240) -> str:
-    """First line of ``text`` as a single sentence, clipped for a board row."""
+    """First line of ``text`` as a single sentence, clipped for a board row.
+
+    A long ask must stay ANSWERABLE: clipping mid-word ("...Approve fast-forwarding
+    origin/main 43ac8a1 → 67285f2, open…") hides the decision. Prefer a sentence
+    boundary inside the budget, then a word boundary, and only then a hard clip.
+    """
     head = " ".join((text or "").strip().splitlines()[:1]).strip()
-    if not head:
-        return ""
-    if len(head) > limit:
-        head = head[: limit - 1].rstrip() + "…"
-    return head
+    if not head or len(head) <= limit:
+        return head
+    window = head[: limit - 1]
+    ends = [match.end() for match in _SENTENCE_END_RE.finditer(window)]
+    if ends:
+        return window[: ends[-1]].strip()
+    cut = window.rfind(" ")
+    return (window[:cut] if cut > limit // 2 else window).rstrip(" ,;:") + "…"
 
 
 def _rule_matches_text(pattern: re.Pattern[str], text: str) -> bool:
@@ -266,3 +278,112 @@ def block_view(
         resolution=NO_RESOLUTION,
         recorded=False,
     )
+
+
+def derived_resolution(
+    kind: Optional[str], *, task_id: Optional[str] = None,
+    parents: Sequence[str] = (),
+) -> str:
+    """The one-sentence action that unblocks a card whose writer stated none.
+
+    Every block path funnels through ``kanban_db.block_task``, so deriving here is
+    what stops ``hermes kanban block --kind needs_input "…"`` (the CLI, the
+    dashboard's drag-to-blocked, the goal-loop callbacks) from parking a card that
+    renders ``To unblock: no resolution recorded`` — the dead end this field
+    exists to remove.
+    """
+    unblock = f"`hermes kanban unblock {task_id}`" if task_id else "unblock the card"
+    if kind == "dependency":
+        wait_for = ", ".join(parents) if parents else "its parent card"
+        return (f"nothing to do here: it promotes automatically when {wait_for} finishes "
+                f"(a human can {unblock} to stop waiting)")
+    if kind == "needs_input":
+        return (f"whoever owns the open question in the block reason above answers it on this "
+                f"card, then a human runs {unblock}")
+    if kind == "capability":
+        return (f"an operator grants the missing access or makes the change named in the block "
+                f"reason above, then runs {unblock}")
+    if kind == "transient":
+        return f"the failure clears (or a human retries), then a human runs {unblock}"
+    return f"fix the cause named above, then run {unblock}"
+
+
+_BLOCK_EVENT_KINDS = ("blocked", "block_loop_detected", "gave_up", "escalated")
+
+
+def _event_payload(event: Any) -> dict[str, Any]:
+    """``event.payload`` as a dict, whether the row was replayed from JSON or a dataclass."""
+    payload = event.get("payload") if isinstance(event, dict) else getattr(event, "payload", None)
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def block_event_context(
+    events: Iterable[Any],
+) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+    """``(last blocked reason, escalation payload)`` from a card's event log."""
+    last_reason: Optional[str] = None
+    escalation: Optional[dict[str, Any]] = None
+    for event in events or ():
+        kind = event.get("kind") if isinstance(event, dict) else getattr(event, "kind", "")
+        if kind not in _BLOCK_EVENT_KINDS:
+            continue
+        payload = _event_payload(event)
+        if payload.get("reason"):
+            last_reason = str(payload["reason"])
+        if payload.get("question"):
+            escalation = payload
+    return last_reason, escalation
+
+
+def block_view_for_task(
+    task: Any, events: Iterable[Any] = (), *, board: Optional[str] = None,
+    read_log: bool = True,
+) -> BlockView:
+    """The ONE renderer for a blocked card, shared by the CLI, the dashboard and the tools.
+
+    Reads the stored record first; for a card parked before the record existed it
+    falls back to the ``blocked`` event, the escalation it carries, then a
+    classification of the stored failure — including the worker log tails the
+    operator should not have to know to open (``read_log=False`` skips those file
+    reads for a board-wide list).
+    """
+    last_reason, escalation = block_event_context(events)
+    tails: list[str] = []
+    needs_tails = read_log and not (task.block_reason or task.block_resolution) and bool(
+        task.last_failure_error)
+    if needs_tails:
+        from hermes_cli import kanban_db as _kbd
+
+        try:
+            tails.append(_kbd.read_worker_log(task.id, tail_bytes=4000, board=board) or "")
+        except OSError:
+            pass
+        # A managed-worker crash's traceback lands in the PROFILE's log, not the
+        # per-task one; read it only for that explicit error so another turn's
+        # traceback cannot be misattributed to this card.
+        if "managed worker" in (task.last_failure_error or "").lower():
+            from hermes_cli import kanban_db_dispatch as _kbdsp
+
+            tails.append(_kbdsp._managed_worker_log_tail(task.assignee))
+    return block_view(
+        task_id=task.id, block_cause=task.block_cause, block_reason=task.block_reason,
+        block_resolution=task.block_resolution, block_kind=task.block_kind,
+        error_text=task.last_failure_error, log_tail="\n".join(part for part in tails if part),
+        assignee=task.assignee, last_block_reason=last_reason, escalation=escalation,
+    )
+
+
+def block_view_dict(task: Any, events: Iterable[Any] = (), *, board: Optional[str] = None,
+                    read_log: bool = True) -> Optional[dict[str, Any]]:
+    """``block_view_for_task`` as the JSON shape every non-text surface ships."""
+    view = block_view_for_task(task, events, board=board, read_log=read_log)
+    return {
+        "cause": view.cause, "reason": view.reason, "resolution": view.resolution,
+        "recorded": view.recorded,
+    }
+
