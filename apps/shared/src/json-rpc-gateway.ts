@@ -1,4 +1,4 @@
-import type { CanonicalClientIdentity } from './gateway-contract.generated.js'
+import type { CanonicalClientIdentity, UserDeviceDescriptor } from './gateway-contract.generated.js'
 import type { GatewayEvent, GatewayEventName } from './gateway-events.js'
 import {
   DEFAULT_HEARTBEAT_DEADLINE_MS,
@@ -261,6 +261,14 @@ export class JsonRpcGatewayClient {
     return null
   }
 
+  /**
+   * The user's own computer this client offers a backend on another machine
+   * (`JsonRpcRequestChannelOptions.userDevice`); none by default. Only the Desktop's client offers one.
+   */
+  protected userDevice(): UserDeviceDescriptor | null | Promise<UserDeviceDescriptor | null> {
+    return null
+  }
+
   constructor(options: GatewayClientOptions = {}) {
     this.options = {
       closedErrorMessage: options.closedErrorMessage ?? 'WebSocket closed',
@@ -302,6 +310,7 @@ export class JsonRpcGatewayClient {
       onUncorrelatedError: this.options.onUncorrelatedError,
       onUnhandledRequest: this.options.onUnhandledRequest,
       requestTimeoutMs: this.options.requestTimeoutMs,
+      userDevice: () => this.userDevice(),
       workingSessionCount: this.options.workingSessionCount
     })
   }
@@ -335,6 +344,11 @@ export class JsonRpcGatewayClient {
   }
 
   /** Resolves once the connected backend's `client.capabilities` handshake has settled. */
+  /** Re-send the user device declaration (the setting changed); a no-op off a `device_bridge` backend. */
+  redeclareDevice(): void {
+    this.channel.redeclareDevice()
+  }
+
   waitForCapabilities(): Promise<void> {
     return this.channel.waitForCapabilities()
   }
