@@ -356,11 +356,14 @@ def test_timed_out_notice_names_the_real_budget():
     from types import SimpleNamespace
     from tui_gateway.session_notifications import _kb_timed_out
 
-    assert _kb_timed_out(None, {"limit_seconds": 600}, "") == \
+    retrying = SimpleNamespace(status="ready")
+    assert _kb_timed_out(retrying, {"limit_seconds": 600}, "") == \
         " timed out (max_runtime=600s); will retry"
-    budget = _kb_timed_out(None, {"budget_used": 90, "budget_max": 90}, "")
+    budget = _kb_timed_out(retrying, {"budget_used": 90, "budget_max": 90}, "")
     assert budget == " timed out (iteration budget 90/90); will retry"
     task = SimpleNamespace(last_failure_error="Iteration budget exhausted (90/90)")
     notice = _kb_timed_out(task, {}, "")
     assert "max_runtime=0s" not in notice
     assert "Iteration budget exhausted" in notice
+    # No post-transition status → no retry promise (evidence, not intent).
+    assert "will retry" not in notice

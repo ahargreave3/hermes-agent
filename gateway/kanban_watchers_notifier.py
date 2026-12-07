@@ -17,7 +17,9 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
-from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
+from gateway.kanban_watchers_common import (
+    _list_boards, _to_thread_process_service, kanban_retry_queued, logger,
+)
 from gateway.wake import session_owned_by_profile
 
 
@@ -482,7 +484,13 @@ def _fmt_timed_out(ev, n) -> tuple:
     limit = int(_payload(ev, "limit_seconds") or 0)
     minutes = max(1, round(limit / 60)) if limit else 0
     span = t("gateway.kanban.ping.limit_minutes", minutes=minutes) if minutes else t("gateway.kanban.ping.limit_generic")
-    return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
+    # "retried automatically" is a claim about the queue: only the card's post-transition
+    # status can back it. A timeout recorded after the worker closed its own card must not
+    # promise a retry that never comes.
+    key = "gateway.kanban.ping.timed_out"
+    if kanban_retry_queued(n.task) is False:
+        key = "gateway.kanban.ping.timed_out_no_retry"
+    return t(key, head=n.head, span=span), None, None
 
 
 # archived / unblocked are claimed (so the cursor advances past them) but
@@ -578,6 +586,17 @@ class _KanbanNotification:
 
     # -- formatting --
 
+    def _wake_status_part(self, kind: str) -> str:
+        """One localized status phrase for the wake summary.
+
+        ``timed_out`` claims the dispatcher retries, so that claim is dropped when the
+        card's post-transition status shows nothing is queued (a finished card cannot be
+        retried; the notice must not say it will be).
+        """
+        if kind == "timed_out" and kanban_retry_queued(self.task) is False:
+            return t("gateway.kanban.wake.timed_out_no_retry")
+        return t(f"gateway.kanban.wake.{kind}")
+
     def format_event(self, ev: Any) -> Optional[str]:
         """Render one event; accumulates wake handoff/review detail. None → silent kind."""
         formatter = _EVENT_FORMATTERS.get(ev.kind)
@@ -605,7 +624,7 @@ class _KanbanNotification:
             # for child tasks; use it only for legacy rows.
             self.session_key = sub["chat_id"] or getattr(task, "session_id", None) or ""
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
-        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
+        _parts = [self._wake_status_part(k) for k in _WAKE_KINDS if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         synth = t(
             "gateway.kanban.wake.message",
