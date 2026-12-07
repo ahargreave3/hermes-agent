@@ -46,6 +46,33 @@ def _board_slugs(kb: Any) -> list:
     return [b.get("slug") or kb.DEFAULT_BOARD for b in _list_boards(kb)]
 
 
+#: Card statuses in which the dispatcher WILL run the card again: the only statuses that
+#: justify telling an operator "will retry" / "retried automatically".
+_RETRY_QUEUED_STATUSES = frozenset({"ready", "running", "review", "todo"})
+
+#: Card statuses that mean the card is over: nothing is queued, nothing will retry.
+_SETTLED_STATUSES = frozenset({"done", "blocked", "cancelled", "archived"})
+
+
+def kanban_retry_queued(task: Any) -> Optional[bool]:
+    """Is a re-run of this card actually queued, from its post-transition status?
+
+    ``None`` when the status is unknown — a notice must not promise a retry it cannot
+    see. This is a status read, never the event's ``retry_status`` intent: the budget
+    guard can fire a few seconds after a worker closed its own card, and that event used
+    to carry ``retry_status: ready`` for a card that was already ``done``.
+    """
+    status = getattr(task, "status", None)
+    if not isinstance(status, str) or not status.strip():
+        return None
+    status = status.strip().lower()
+    if status in _RETRY_QUEUED_STATUSES:
+        return True
+    if status in _SETTLED_STATUSES:
+        return False
+    return None
+
+
 def _cap_int(raw: Any) -> Optional[int]:
     """Parse one ``kanban.*`` concurrency cap: a positive int, else None (unset, invalid or < 1).
 

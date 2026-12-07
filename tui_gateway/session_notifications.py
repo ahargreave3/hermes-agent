@@ -441,23 +441,60 @@ def _kb_completed(task, payload: dict, title: str) -> str:
     return f" done — {title}{handoff}"
 
 
+#: Card statuses in which the dispatcher WILL run the card again: the only statuses that
+#: justify telling the operator "will retry".
+_KB_RETRY_STATUSES = frozenset({"ready", "running", "review", "todo"})
+
+#: Card statuses that mean the card is over and nobody is going to retry it.
+_KB_DONE_STATUSES = frozenset({"done", "completed"})
+
+
+def _kb_post_status(task) -> str:
+    """The card's status AFTER the transition this event records ("" when unknown)."""
+    status = getattr(task, "status", None)
+    return status.strip().lower() if isinstance(status, str) else ""
+
+
+def _kb_retry_suffix(task) -> str:
+    """What actually happened after a timeout — evidence, never intent.
+
+    A retry is only claimed when the card's post-transition status shows a re-run queued
+    (``ready``/``running``/``review``). A card that already finished is reported as done;
+    an unknown status says nothing rather than promising a retry that may not exist.
+    """
+    status = _kb_post_status(task)
+    if status in _KB_RETRY_STATUSES:
+        return "; will retry"
+    if status in _KB_DONE_STATUSES:
+        return "; card is done — nothing was retried"
+    if status:
+        return f"; card is {status} — nothing was retried"
+    return ""
+
+
 def _kb_timed_out(task, payload: dict, title: str) -> str:
-    """Name the budget that actually ran out; never print ``max_runtime=0s``.
+    """Name the budget that actually ran out AND what happened next.
 
     A per-turn iteration-budget exhaustion is recorded as ``timed_out`` with no
     ``limit_seconds`` (the card has no ``max_runtime_seconds``), so the old
     ``or 0`` clause read as "killed after 0 seconds". Say which limit fired.
+
+    "will retry" is a claim about the dispatcher's queue, so it is made only when the
+    card's POST-transition status proves a re-run is queued — never from the event's
+    intent. The budget guard can fire seconds after a worker closed its own card, and
+    "will retry" for a card that is already ``done`` was a false alarm in both halves.
     """
+    suffix = _kb_retry_suffix(task)
     with contextlib.suppress(TypeError, ValueError):
         limit = int(payload.get("limit_seconds") or 0)
         if limit:
-            return f" timed out (max_runtime={limit}s); will retry"
+            return f" timed out (max_runtime={limit}s){suffix}"
     budget = payload.get("budget_max")
     if budget:
-        return f" timed out (iteration budget {payload.get('budget_used')}/{budget}); will retry"
+        return f" timed out (iteration budget {payload.get('budget_used')}/{budget}){suffix}"
     error = str(payload.get("error") or getattr(task, "last_failure_error", "") or "").strip()
     first = error.splitlines()[0][:120] if error else ""
-    return f" timed out ({first}); will retry" if first else " timed out; will retry"
+    return f" timed out ({first}){suffix}" if first else f" timed out{suffix}"
 
 
 # kind -> (glyph, suffix after "Kanban <id>"); silent kinds (archived/unblocked) are absent → None.

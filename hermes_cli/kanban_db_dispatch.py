@@ -37,6 +37,10 @@ if TYPE_CHECKING:
 # dispatcher parks the task in ``blocked`` with a reason — prevents retry storms.
 DEFAULT_FAILURE_LIMIT = 2
 
+# Card statuses that mean the card is over: a failure recorded against one of these
+# would be a second terminal verdict on a card somebody already settled.
+_SETTLED_TASK_STATUSES = frozenset({"done", "blocked", "cancelled", "archived"})
+
 # Keep a little wall-clock budget for the worker to observe a terminal timeout
 # and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
 # before max_runtime_seconds kills it.
@@ -1606,6 +1610,21 @@ def _record_task_failure(
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if row is None:
+            return False
+        # A settled run is terminal. ``_end_run``'s CAS (``WHERE ended_at IS NULL``) would
+        # close nothing, but the unconditional ``_append_event`` below would still stamp a
+        # SECOND terminal outcome — with a ``retry_status`` — onto a card that already
+        # completed or blocked. That event pair is what promotes a finished card back to
+        # ``ready`` and re-runs it. Every ``end_run`` caller acts on a live run; when there
+        # is provably none, record nothing.
+        if end_run and (
+            row["status"] in _SETTLED_TASK_STATUSES
+            or _kb._current_run_id(conn, task_id) is None
+        ):
+            _kb._log.info(
+                "kanban: %s is already settled (%s) — refusing to record %r failure",
+                task_id, row["status"], outcome,
+            )
             return False
         retry_status = (
             _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
