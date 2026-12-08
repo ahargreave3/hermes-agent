@@ -1996,11 +1996,47 @@ def _latest_event(
     return conn.execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone()
 
 
+def _assigned_away_from_review_after(
+    conn: sqlite3.Connection, task_id: str, hint_id: int,
+) -> bool:
+    """Whether the card was handed to another desk after the review hint.
+
+    A reassignment made while a card is blocked records only the new owner — no
+    status event, nothing the resume hint can see — so the stale ``review`` hint
+    would otherwise win and an implementation card would resume in the review
+    column. That is what happened to `t_14f751de` on 2026-12-08: assigned `dev`
+    at 01:27:18, unblocked to ``review`` at 01:27:22, reviewer dispatched four
+    minutes later. The desk named by the newest ``review_requested`` is the only
+    profile a review resume is valid for; any other owner means the card left
+    that lane on purpose.
+    """
+    review_row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'review_requested' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    reviewer = str(_json_dict(_row_get(review_row, "payload")).get("reviewer") or "").strip()
+    if not reviewer:
+        return False
+    assigned = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'assigned' AND id > ? "
+        "ORDER BY id DESC LIMIT 1", (task_id, int(hint_id or 0)),
+    ).fetchone()
+    assignee = str(_json_dict(_row_get(assigned, "payload")).get("assignee") or "").strip()
+    if not assignee:
+        return False
+    return assignee.casefold() != reviewer.casefold()
+
+
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     """``review`` when the newest lifecycle event carries a review
-    ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy)."""
+    ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy).
+
+    A ``review`` hint only holds while the card is still the review desk's: if it
+    was reassigned out of that desk after the hint was recorded, the card resumes
+    ``ready`` (see :func:`_assigned_away_from_review_after`).
+    """
     row = conn.execute(
-        "SELECT payload FROM task_events "
+        "SELECT id, payload FROM task_events "
         "WHERE task_id = ? AND kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
@@ -2010,6 +2046,8 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     payload = _json_dict(_row_get(row, "payload"))
     for key in ("resume_status", "retry_status", "source_status"):
         if payload.get(key) == "review":
+            if _assigned_away_from_review_after(conn, task_id, int(_row_get(row, "id") or 0)):
+                return "ready"
             return "review"
     return "ready"
 
