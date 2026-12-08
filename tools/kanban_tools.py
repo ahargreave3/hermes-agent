@@ -858,6 +858,12 @@ def _handle_complete(args: dict, **kw) -> str:
             return tool_error(
                 "kanban_complete refused: " + str(signed_off_err) +
                 " Hand it back with kanban_request_review instead.")
+        except kb.MissingVerdictError as no_verdict_err:
+            # The complement: a gated card with no verdict at all. The kernel gate
+            # already ran inside complete_task and left an audit event.
+            return tool_error(
+                "kanban_complete refused: " + str(no_verdict_err) +
+                " Nothing was changed; the card and its run are still open.")
         task = kb.get_task(conn, tid)
         if not ok:
             # complete_task reports every refusal as bare False; a reopened or
