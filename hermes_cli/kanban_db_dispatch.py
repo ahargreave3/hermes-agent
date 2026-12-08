@@ -967,6 +967,33 @@ _PROTOCOL_VIOLATION_FAILURE_LIMIT = 3
 _PROTOCOL_VIOLATION_SCAN_LIMIT = 50
 
 
+def _protocol_violation_block_record(
+    task_id: str, streak: int, dead: _DeadWorker,
+) -> tuple[str, str, str]:
+    """``(cause, reason, resolution)`` for the card a clean-exit streak parks.
+
+    The generic classifier reports this as an unclassified crash, which tells the reader
+    nothing and hides the fact that the work may already be done — every violation of the
+    streak left its worker's last output in a comment (``_salvage_clean_exit``). Name the
+    protocol violation and point at that comment instead.
+    """
+    from hermes_cli import kanban_block_cause as kbc
+
+    comment_id = dead.event_payload.get("comment_id")
+    where = f"comment {comment_id}" if comment_id else "the card's comment thread"
+    runs = "1 run" if streak == 1 else f"{streak} consecutive runs"
+    reason = (
+        f"the worker ended {runs} cleanly without filing a terminal kanban call, so the "
+        f"card was left open — what it did is quoted in {where}"
+    )
+    resolution = (
+        f"read {where}, verify that work (branch, commits, files), then complete the card; "
+        f"`hermes kanban unblock {task_id}` re-runs it with that context if anything is "
+        f"still missing"
+    )
+    return kbc.CAUSE_PROTOCOL_VIOLATION, reason, resolution
+
+
 def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     """Count the task's trailing run of clean-exit protocol violations.
 
@@ -1061,6 +1088,71 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
         if ln and not ln.startswith(_log_noise_prefixes()):
             lines.append(ln)
     return " ".join(lines)[-400:]
+
+
+# Author of the comment the runner leaves when a worker ends without a terminal call. Not a
+# profile name: nobody "said" it, the supervisor did, and a reader must be able to tell.
+_PROTOCOL_VIOLATION_AUTHOR = "hermes-dispatcher"
+
+# Prefix on the closed run's ``summary``. ``_ctx_prior_attempts`` shows that summary to the
+# retry worker before its own work, so a retry can verify what is already there instead of
+# starting again — which is the whole point of keeping the excerpt.
+_PROTOCOL_VIOLATION_SUMMARY_PREFIX = "[clean exit, no terminal board call] "
+
+
+def _protocol_violation_excerpt(dead: _DeadWorker) -> str:
+    """The worker's own last words, as captured by ``_classify_dead_worker`` ('' when none).
+
+    The per-task log keeps a ``Session: local-<hash>`` line between attempts; it is
+    bookkeeping, not the worker's output, and the excerpt is 400 chars of a card comment —
+    strip it so the reader gets the words that matter.
+    """
+    raw = str(dead.event_payload.get("worker_output") or "")
+    return re.sub(r"Session: local-[0-9a-f]{16,}\s*", "", raw).strip()
+
+
+def _protocol_violation_summary(dead: _DeadWorker) -> Optional[str]:
+    """Run summary for a clean exit: the excerpt, framed so nobody reads it as a handoff."""
+    excerpt = _protocol_violation_excerpt(dead)
+    if not excerpt:
+        return None
+    return (_PROTOCOL_VIOLATION_SUMMARY_PREFIX + excerpt)[:1000]
+
+
+def _salvage_clean_exit(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker) -> int:
+    """Put a clean exit's last output ON THE CARD, and return the comment id.
+
+    A worker that answered in prose instead of calling ``kanban_complete`` usually did the
+    work: the closing call was skipped, or it was refused until the tool guardrail halted
+    the turn (``run_agent._toolguard_controlled_halt_response``). The only evidence is its
+    last output, and it used to reach a 500-char ``last_failure_error`` and nothing else, so
+    the retry started from zero and redid the card. A comment is durable and lands in every
+    later worker's injected context (``build_worker_context`` -> ``_ctx_comments``).
+    """
+    excerpt = _protocol_violation_excerpt(dead)
+    run_id = _kb._current_run_id(conn, task_id)
+    quoted = (
+        "```\n" + excerpt + "\n```"
+        if excerpt
+        else "_the worker left no readable output — its per-task log was empty or missing_"
+    )
+    body = "\n".join([
+        "**Worker exited cleanly without a terminal kanban call.**",
+        "",
+        "No `kanban_complete`, `kanban_block` or `kanban_request_review` was filed for this "
+        "run, so the runner is recording what it did here instead of discarding it.",
+        "",
+        f"- run {run_id if run_id is not None else '(unknown)'}, worker pid "
+        f"{dead.event_payload.get('pid')}, exit code {dead.code}",
+        "- last output, quoted verbatim (tail):",
+        "",
+        quoted,
+        "",
+        "Before redoing any of this work: check whether it is already done (branch and "
+        "commits, files, services). Then file the terminal call — a run that does not close "
+        "the card counts as failed no matter what it did.",
+    ])
+    return _kb.add_comment(conn, task_id, _PROTOCOL_VIOLATION_AUTHOR, body)
 
 
 @dataclass
@@ -1279,9 +1371,14 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             )
             if cur.rowcount != 1:
                 continue
+            if dead.protocol_violation:
+                # Never discard the run silently: the excerpt goes on the card (comment) and
+                # into the run's summary, which the retry worker reads before its own work.
+                dead.event_payload["comment_id"] = _salvage_clean_exit(conn, row["id"], dead)
             run_id = _kb._end_run(
                 conn, row["id"],
                 outcome=dead.run_outcome, status=dead.run_outcome,
+                summary=_protocol_violation_summary(dead) if dead.protocol_violation else None,
                 error=dead.error_text,
                 metadata=dict(dead.event_payload),
             )
@@ -1413,6 +1510,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list,
                     "protocol_violations": streak,
                     "protocol_violation_limit": violation_limit,
                 },
+                block_override=_protocol_violation_block_record(tid, streak, dead),
                 board=board,
             )
         elif dead.terminal_provider:
@@ -1457,7 +1555,9 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     Restores the source phase immediately (no waiting for the claim TTL), for
     tasks claimed by *this host* only — other hosts' PIDs are meaningless.
     Clean exit while ``running`` is a protocol violation with a bounded
-    violation-only retry budget; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a quota
+    violation-only retry budget, and its last output is kept on the card
+    (``_salvage_clean_exit``) so the retry verifies the work instead of redoing
+    it; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a quota
     wall, released WITHOUT counting a failure and surfaced via the
     ``_last_rate_limited`` attribute (the return stays crashed-only). An
     attempt its owner settled ``interrupted`` was ended by the HOST (gateway
@@ -1581,6 +1681,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    block_override: Optional[tuple[str, str, str]] = None,
     board: Optional[str] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
@@ -1600,6 +1701,11 @@ def _record_task_failure(
     with ``infrastructure: true`` but ``consecutive_failures`` is left alone and
     the breaker never trips; the card stays retryable and
     :func:`check_respawn_guard` spaces the retries.
+
+    ``block_override=(cause, reason, resolution)``: the caller knows this failure
+    better than the classifier does (a clean-exit protocol violation has its own
+    cause, and the worker's last output is already on the card as a comment). It
+    replaces ``_block_record`` for the block the trip writes.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
@@ -1669,7 +1775,11 @@ def _record_task_failure(
 
         # Spawn path (release_claim) is still running and also clears claim
         # state; the timeout/crash path already did.
-        cause, block_reason, block_resolution = _block_record(conn, task_id, error=error, board=board)
+        cause, block_reason, block_resolution = (
+            block_override
+            if block_override is not None
+            else _block_record(conn, task_id, error=error, board=board)
+        )
         conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
