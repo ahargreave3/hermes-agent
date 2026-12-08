@@ -986,6 +986,12 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                                  f"(>=40 chars) and --metadata with verdict/approved, plus "
                                  f"commit/branch when the card carries a diff.")
                 return False
+            except kb.SignedOffCardError as signed_off_err:
+                # The release gate owns this transition: it approved the card and
+                # releases it from `review`. --force is the operator's abandonment
+                # override and is honoured inside the gate.
+                fail_msg[tid] = f"cannot complete {tid}: {signed_off_err}"
+                return False
             if not done:
                 # complete_task returns bare False for a dependency refusal too;
                 # name the open parents instead of claiming the id is unknown.
