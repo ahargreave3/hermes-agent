@@ -78,6 +78,11 @@ _version_info._cached_version_info = _SEEDED_VERSION_INFO
 # would silently stop protecting the operator's actual ~/.hermes (#69385).
 _PRE_SANDBOX_KANBAN_OVERRIDE = os.environ.get("HERMES_KANBAN_HOME", "").strip()
 _PRE_SANDBOX_HERMES_HOME = os.environ.get("HERMES_HOME", "")
+# A dispatched worker shell carries the live board pinned in ``HERMES_KANBAN_DB``.
+# ``_hermetic_environment`` strips it per test, but anything that resolves a board
+# before that fixture runs (module import, a fixture ordered ahead of it, a helper
+# that ignores the fixture) still sees the pin, so the deny-list must name it too.
+_PRE_SANDBOX_KANBAN_DB = os.environ.get("HERMES_KANBAN_DB", "").strip()
 
 # Capture before any test fixture can override Path.home()/LOCALAPPDATA.
 from hermes_constants import _get_platform_default_hermes_home
@@ -677,7 +682,16 @@ def _capture_real_kanban_root() -> Path:
     deny-list keeps pointing at the operator's actual root. Mirrors
     ``kanban_db.kanban_home()`` resolution order:
     1. ``HERMES_KANBAN_HOME`` env var when set and non-empty
-    2. the real (pre-sandbox) Hermes root otherwise
+    2. a genuinely custom (non-production) pre-sandbox ``HERMES_HOME``
+    3. the platform-default Hermes root (``%LOCALAPPDATA%\\hermes`` on Windows,
+       ``~/.hermes`` elsewhere) — the same oracle the live state.db guard uses
+
+    Step 3 used to be a bare ``Path.home() / ".hermes"``. On Windows that is not
+    the Hermes root, so the deny-list named a directory that does not exist and
+    every check passed vacuously: a ``--noconftest`` run of
+    ``tests/hermes_cli/test_kanban_review_lifecycle.py`` from a dispatched
+    worker shell (2026-12-08 02:13-02:14) resolved ``HERMES_KANBAN_DB`` straight
+    to the live board and wrote 30 fixture cards per run into it.
     """
     if _PRE_SANDBOX_KANBAN_OVERRIDE:
         return Path(_PRE_SANDBOX_KANBAN_OVERRIDE).expanduser().resolve()
@@ -691,12 +705,43 @@ def _capture_real_kanban_root() -> Path:
         # root matters).
         from hermes_constants import get_default_hermes_root
         return get_default_hermes_root().resolve()
-    # No pre-existing HERMES_HOME: the real root is the platform default,
-    # NOT the sandbox tempdir now sitting in the env.
+    from persistence.sqlite._state.guard import _real_platform_state_root
+
+    platform_root = _real_platform_state_root()
+    if platform_root is not None:
+        return platform_root.resolve()
+    # Last resort only when the platform oracle is unavailable (odd platform /
+    # unusable HOME). Deliberately the historical guess.
     return (Path.home() / ".hermes").resolve()
 
 
 _REAL_KANBAN_ROOT = _capture_real_kanban_root()
+
+#: The exact board file a dispatched worker shell pinned, captured before the
+#: hermetic fixture strips the env var. A write that resolves here is live, even
+#: if the path somehow sits outside ``_REAL_KANBAN_ROOT``.
+_PRE_SANDBOX_KANBAN_DB_PATHS = (
+    (Path(_PRE_SANDBOX_KANBAN_DB).expanduser().resolve(),)
+    if _PRE_SANDBOX_KANBAN_DB
+    else ()
+)
+
+
+def _is_live_kanban_write_target(resolved: Path) -> bool:
+    """True when ``resolved`` is a board file tests must never write.
+
+    Deny-list semantics (not an allow-list): a test fixture may legitimately move
+    ``HERMES_HOME`` to a sibling tempdir, so only the real root and the pinned
+    live board are refused.
+    """
+    if resolved in _PRE_SANDBOX_KANBAN_DB_PATHS:
+        return True
+    try:
+        resolved.relative_to(_REAL_KANBAN_ROOT)
+    except ValueError:
+        return False
+    return True
+
 
 
 @pytest.fixture(autouse=True)
@@ -739,16 +784,14 @@ def _kanban_write_guard(_hermetic_environment, monkeypatch):
                 .expanduser()
                 .resolve()
             )
-        try:
-            resolved.relative_to(_REAL_KANBAN_ROOT)
-        except ValueError:
-            # Resolved path is NOT under the real root — safe to write.
+        if not _is_live_kanban_write_target(resolved):
+            # Not the live board — safe to write.
             return _orig_connect(db_path, *args, **kwargs)
         raise RuntimeError(
             f"kanban_write_guard: kanban DB path resolved to {resolved}, "
-            f"which is under the REAL kanban root ({_REAL_KANBAN_ROOT}). "
+            f"which is the REAL kanban board (root {_REAL_KANBAN_ROOT}). "
             f"Hermetic isolation has been bypassed — refusing to write "
-            f"to the real ~/.hermes. See #69283."
+            f"to the real board. See #69283."
         )
 
     monkeypatch.setattr(_kdbc, "connect", _guarded_connect)
