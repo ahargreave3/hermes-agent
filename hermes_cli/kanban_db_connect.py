@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
 import random
 import re
 import secrets
@@ -685,6 +686,72 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     return conn, out
 
 
+_LIVE_BOARD_GUARD_BYPASS_ENV = "HERMES_KANBAN_GUARD_BYPASS"
+
+
+def _is_live_board_db(resolved: Path, root: Path) -> bool:
+    """``resolved`` is the DEFAULT board (``<root>/kanban.db``) or a named board
+    (``<root>/kanban/boards/<slug>/kanban.db``) of the real install.
+
+    Only the DB files themselves — a workspace, attachment dir or checkout that
+    happens to live under the root is not the live board.
+    """
+    if resolved.parent == root:
+        return resolved.name == "kanban.db"
+    try:
+        parts = resolved.relative_to(root).parts
+    except ValueError:
+        return False
+    return len(parts) == 4 and parts[0] == "kanban" and parts[1] == "boards" and parts[3] == "kanban.db"
+
+
+def _refuse_live_board_open_in_test_context(path: Path) -> None:
+    """Refuse to open the operator's LIVE board from a pytest-context process.
+
+    Field evidence (2026-12-08): ``pytest --noconftest`` on
+    ``tests/hermes_cli/test_kanban_review_lifecycle.py`` skipped
+    ``tests/conftest.py``, so nothing stripped the dispatched worker shell's
+    ``HERMES_KANBAN_DB`` pin. ``kanban_db_path`` honours that pin over
+    ``HERMES_HOME``, every ``create_task`` in the suite landed on the live
+    default board (20+ fixture cards: "changes requested", "recent success",
+    "already PRed" ...) and the dispatcher spawned real workers for them.
+
+    ``tests/conftest.py``'s write guard patches ``connect`` — useless when
+    conftest is skipped. This check lives in the resolver both paths share, and
+    mirrors ``persistence.sqlite._state.guard``'s live state.db guard: env
+    marker or pytest ancestry, fail-closed, with a bypass for the rare test
+    that genuinely needs the live board.
+    """
+    if os.environ.get(_LIVE_BOARD_GUARD_BYPASS_ENV) or os.environ.get(
+        "HERMES_STATE_DB_GUARD_BYPASS"
+    ):
+        return
+    # Lazy: ``persistence`` is a heavy import and must not join this module's
+    # import graph (nor a cycle reach it) just to answer "not under pytest".
+    from persistence.sqlite._state.guard import _in_test_context, _real_platform_state_root
+
+    if not _in_test_context():
+        return
+    root = _real_platform_state_root()
+    if root is None:
+        return
+    try:
+        resolved = Path(path).expanduser().resolve()
+        root = root.expanduser().resolve()
+    except OSError:
+        return
+    if not _is_live_board_db(resolved, root):
+        return
+    raise RuntimeError(
+        "live-system guard: test attempted to open the live kanban board at "
+        f"{resolved} (under real Hermes root {root}). Tests must run against a "
+        "temporary board — unset HERMES_KANBAN_DB/HERMES_KANBAN_BOARD, set "
+        "HERMES_HOME (or pass an explicit tmp db_path) and run the file through "
+        "scripts/run_tests.sh so tests/conftest.py isolates it. A test that "
+        f"genuinely needs the live board sets {_LIVE_BOARD_GUARD_BYPASS_ENV}=1."
+    )
+
+
 def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
     """Refuse to create a fresh DB for a board that is not live.
 
@@ -741,6 +808,7 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
     :func:`kanban_db_path` (``HERMES_KANBAN_DB`` -> ``HERMES_KANBAN_BOARD`` ->
     ``<root>/kanban/current`` -> ``default``)."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
+    _refuse_live_board_open_in_test_context(path)
     from agent.delegation_context import kanban_path_is_fenced
     if kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
@@ -830,6 +898,7 @@ def init_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> P
     migration pass — callers that know the on-disk schema may have drifted
     (tests writing legacy event kinds, external upgrades) use it to force it."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
+    _refuse_live_board_open_in_test_context(path)
     _refuse_dead_board_resurrection(path, board)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Clear the cache entry so connect() re-runs schema + migrations.
