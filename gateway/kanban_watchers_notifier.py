@@ -405,6 +405,49 @@ def _clip(ev: Any, key: str, msg_key: str, limit: int) -> str:
 _NL = "\n{}"
 
 
+#: AgentOS dashboard deep-link base for a kanban card (same host the dashboard serves).
+KANBAN_CARD_URL = "https://agentos.agh.agh3.com/kanban"
+#: Hard cap for one chat ping. Whole-line truncation only: a chat message must never
+#: end mid-word, and the card URL must never be cut in half.
+KANBAN_PING_MAX_CHARS = 400
+
+
+def kanban_card_link(task_id: str, board_slug: Optional[str]) -> str:
+    """Deep link to one card; the board slug is resolved by the caller (never hardcoded)."""
+    link = f"{KANBAN_CARD_URL}?task={task_id}"
+    return f"{link}&board={board_slug}" if board_slug else link
+
+
+def _cap_ping(text: str, limit: int = KANBAN_PING_MAX_CHARS) -> str:
+    """Trim a rendered ping to ``limit`` chars without cutting a line or the card URL.
+
+    The trailing ``Card: …`` line is reserved first and always kept whole; the
+    remaining lines are added from the top only while they fit entirely. The
+    first line (card id + title) is the one that matters when a title is long,
+    so it is ellipsized rather than dropped.
+    """
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    link_line = ""
+    if lines and lines[-1].startswith("Card: "):
+        link_line = lines.pop()
+        if len(link_line) > limit:  # nothing left to trim but the URL itself: keep it verbatim
+            return link_line
+    budget = limit - (len(link_line) + 1 if link_line else 0)
+    kept: list[str] = []
+    used = 0
+    for i, line in enumerate(lines):
+        if used + len(line) + (1 if kept else 0) > budget:
+            if i == 0:  # header: id + title, ellipsized to whatever room is left
+                kept.append(line[: max(1, budget - 1)].rstrip() + "…")
+            break
+        kept.append(line)
+        used += len(line) + (1 if len(kept) > 1 else 0)
+    body = "\n".join(kept)
+    return f"{body}\n{link_line}" if link_line else body
+
+
 def _first_line(text: str, limit: int) -> str:
     lines = text.strip().splitlines()
     return lines[0][:limit] if lines else text[:limit]
@@ -418,8 +461,9 @@ def _fmt_completed(ev, n) -> tuple:
         wake_handoff = _first_line(str(payload_summary), 200)
     elif n.task and n.task.result:
         wake_handoff = _first_line(n.task.result, 160)
-    handoff = f"\n{wake_handoff}" if wake_handoff is not None else ""
-    return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
+    handoff = "\n" + t("gateway.kanban.wake.handoff", summary=wake_handoff) if wake_handoff is not None else ""
+    return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff,
+             card_link=n.card_link), wake_handoff, None
 
 
 def _fmt_review_requested(ev, n) -> tuple:
@@ -430,9 +474,10 @@ def _fmt_review_requested(ev, n) -> tuple:
     summary = _payload(ev, "summary")
     if summary:
         summary = str(summary)
-        handoff = f"\n{summary[:200]}"
+        handoff = "\n" + t("gateway.kanban.wake.handoff", summary=summary[:200])
         wake_handoff = _first_line(summary, 200)
-    return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
+    return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff,
+             card_link=n.card_link), wake_handoff, None
 
 
 def _fmt_changes_requested(ev, n) -> tuple:
@@ -444,8 +489,8 @@ def _fmt_changes_requested(ev, n) -> tuple:
     provenance = t("gateway.kanban.ping.reviewer_suffix", reviewer=reviewer) if reviewer else ""
     if implementer:
         provenance += t("gateway.kanban.ping.implementer_suffix", implementer=implementer)
-    msg = t("gateway.kanban.ping.changes_requested",
-            board_tag=n.board_tag, task_id=n.task_id, reason=reason_text, provenance=provenance)
+    msg = t("gateway.kanban.ping.changes_requested", board_tag=n.board_tag, task_id=n.task_id,
+            title=n.title, reason=reason_text, provenance=provenance, card_link=n.card_link)
     return msg, None, reason_text
 
 
@@ -462,12 +507,28 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
     kind = _payload(ev, "kind")
     decision = kind == "needs_input"
     msg = t(
-        "gateway.kanban.ping.triage", head=n.head,
+        "gateway.kanban.ping.triage", head=n.head, title=n.title,
         why=t("gateway.kanban.ping.triage_decision" if decision else "gateway.kanban.ping.triage_attention"),
         recurrences=_clip(ev, "recurrences", "gateway.kanban.ping.triage_recurrences", 200),
         reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160),
+        card_link=n.card_link,
     )
     return msg, None, None
+
+
+def _fmt_blocked(ev, n) -> tuple:
+    return t("gateway.kanban.ping.blocked", head=n.head, title=n.title,
+             reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160),
+             card_link=n.card_link), None, None
+
+
+def _fmt_crashed(ev, n) -> tuple:
+    return t("gateway.kanban.ping.crashed", head=n.head, title=n.title, card_link=n.card_link), None, None
+
+
+def _fmt_status(ev, n) -> tuple:
+    return t("gateway.kanban.ping.status", head=n.head, title=n.title,
+             status=_payload(ev, "status") or "", card_link=n.card_link), None, None
 
 
 def _fmt_gave_up(ev, n) -> tuple:
@@ -477,7 +538,8 @@ def _fmt_gave_up(ev, n) -> tuple:
     count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
              else t("gateway.kanban.ping.kept_failing"))
     last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
-    return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
+    return t("gateway.kanban.ping.gave_up", head=n.head, title=n.title, count=count, last=last,
+             task_id=n.task_id, card_link=n.card_link), None, None
 
 
 def _fmt_timed_out(ev, n) -> tuple:
@@ -490,7 +552,7 @@ def _fmt_timed_out(ev, n) -> tuple:
     key = "gateway.kanban.ping.timed_out"
     if kanban_retry_queued(n.task) is False:
         key = "gateway.kanban.ping.timed_out_no_retry"
-    return t(key, head=n.head, span=span), None, None
+    return t(key, head=n.head, title=n.title, span=span, card_link=n.card_link), None, None
 
 
 # archived / unblocked are claimed (so the cursor advances past them) but
@@ -498,14 +560,11 @@ def _fmt_timed_out(ev, n) -> tuple:
 # never wake the creator.
 _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "completed": _fmt_completed,
-    "blocked": lambda ev, n: (
-        t("gateway.kanban.ping.blocked", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160)),
-        None, None,
-    ),
+    "blocked": _fmt_blocked,
     "gave_up": _fmt_gave_up,
-    "crashed": lambda ev, n: (t("gateway.kanban.ping.crashed", head=n.head), None, None),
+    "crashed": _fmt_crashed,
     "timed_out": _fmt_timed_out,
-    "status": lambda ev, n: (t("gateway.kanban.ping.status", head=n.head, status=_payload(ev, "status") or ""), None, None),
+    "status": _fmt_status,
     "review_requested": _fmt_review_requested,
     "changes_requested": _fmt_changes_requested,
     "block_loop_detected": _fmt_block_loop_detected,
@@ -539,6 +598,8 @@ class _KanbanNotification:
         # Attribute the ping to the worker that did the work.
         tag = t("gateway.kanban.ping.assignee_tag", assignee=task.assignee) if task and task.assignee else ""
         self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=self.task_id)
+        # Clickable AgentOS deep link; board_slug is the resolved board this card lives on.
+        self.card_link = kanban_card_link(self.task_id, self.board_slug)
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         mode = sub.get("delivery_mode") or "notify"
@@ -598,7 +659,11 @@ class _KanbanNotification:
         return t(f"gateway.kanban.wake.{kind}")
 
     def format_event(self, ev: Any) -> Optional[str]:
-        """Render one event; accumulates wake handoff/review detail. None → silent kind."""
+        """Render one event; accumulates wake handoff/review detail. None → silent kind.
+
+        Every rendered ping is capped at ``KANBAN_PING_MAX_CHARS`` on whole-line
+        boundaries so a long title or summary can never cut the card URL.
+        """
         formatter = _EVENT_FORMATTERS.get(ev.kind)
         if formatter is None:
             return None
@@ -607,7 +672,7 @@ class _KanbanNotification:
             self.wake_handoff = handoff
         if review_detail is not None:
             self.wake_review_detail = review_detail
-        return msg
+        return _cap_ping(msg)
 
     def build_wake_text(self) -> None:
         """Set ``wake_kinds`` / ``session_key`` / ``synth`` for the wake paths."""
