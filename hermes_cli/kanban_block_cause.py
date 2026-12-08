@@ -32,6 +32,11 @@ CAUSE_SKILL_UNAVAILABLE = "skill_unavailable"
 CAUSE_PROVIDER_AUTH = "provider_auth"
 CAUSE_WORKSPACE_RESOLUTION = "workspace_resolution"
 CAUSE_MODEL_CALL_EMPTY = "model_call_empty"
+# The worker ended its turn without filing a terminal board call (``kanban_complete`` /
+# ``kanban_block`` / ``kanban_request_review``). The work may well be finished — only the
+# paperwork is missing — which is why the runner quotes the worker's last output onto the
+# card instead of discarding the run (see ``kanban_db_dispatch._salvage_clean_exit``).
+CAUSE_PROTOCOL_VIOLATION = "protocol_violation"
 # The HOST ended the attempt (its gateway generation went away mid-turn). The card did
 # nothing wrong, so this cause never spends its failure budget — see
 # ``kanban_db_dispatch.INFRA_RESTART_OUTCOME``.
@@ -44,6 +49,7 @@ BLOCK_CAUSES = (
     CAUSE_PROVIDER_AUTH,
     CAUSE_WORKSPACE_RESOLUTION,
     CAUSE_MODEL_CALL_EMPTY,
+    CAUSE_PROTOCOL_VIOLATION,
     CAUSE_UNKNOWN,
 )
 
@@ -129,6 +135,17 @@ _FAILURE_RULES: tuple[_FailureRule, ...] = (
         "the host gateway was restarted while this attempt was running, so the turn was cut "
         "short and the card was charged nothing: {detail}",
         INFRA_RESTART_RESOLUTION,
+    ),
+    (
+        # The RUNNER's own sentence, anchored at line start: a worker's quoted last output
+        # follows a `` Worker's last output: `` separator on the same line, so a worker that
+        # merely PRINTED this sentence is not classified as one.
+        CAUSE_PROTOCOL_VIOLATION,
+        re.compile(r"^\s*worker exited cleanly \(rc=0\) without kanban_complete", re.M),
+        "the worker ended its turn without filing a terminal kanban call, so the card was "
+        "left open: {detail}",
+        "read the run's last output in the card's comment thread, verify the work it "
+        "describes against the branch and files, then file the verdict",
     ),
     (
         CAUSE_SKILL_UNAVAILABLE,
