@@ -2758,6 +2758,9 @@ def complete_task(
     # A signed-off gated card is released from `review` by the gate, never closed
     # by the desk: `done` is the column the gate cannot read.
     signed_off_completion_gate(conn, task_id, force=force)
+    # The same rule from the other side: a gated card cannot reach `done` without a
+    # recorded verdict either, or the work strands with nothing for the gate to release.
+    verdict_required_completion_gate(conn, task_id, force=force)
     _gate_undelivered_escalation(conn, task_id, force=force)
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
@@ -3723,6 +3726,39 @@ def request_review(
     return _ret(True)
 
 
+class MissingVerdictError(ValueError):
+    """``complete_task`` refused: this card lands through a release gate and no verdict
+    (and no release, refusal or override) is on it.
+
+    The complement of ``SignedOffCardError``. That fence sees a card that carries the
+    gate's ``signoff:`` marker and refuses the close; this one sees the reverse order —
+    the card closed with *nothing* on it, so the gate never had a verdict to release and
+    the work is stranded while the board reads ``done`` (five such cards on 2026-12-08).
+    ``complete_task`` refuses to require-one unless the card is gated, which is decided
+    from exactly two local facts: the gate itself has commented on the card (only the
+    gate writes that author), or the card declares a repo that a configured
+    ``release-gate.yaml`` serves. A ``ValueError`` so tool handlers treat it as
+    recoverable: nothing was mutated and the run stays open.
+    """
+
+    def __init__(self, task_id: str, *, repo: str = "", source: str = ""):
+        self.task_id = task_id
+        self.repo = repo
+        self.source = source
+        where = f"`{repo}`" if repo else "a repo served by a release gate"
+        super().__init__(
+            f"{task_id} lands through a release gate ({where}) and carries no recorded "
+            "verdict, so completing it strands the work — the gate only releases a card it "
+            "reviewed, and `done` cannot be reopened. Record the verdict first, in the gated "
+            f"repo: `python scripts/release.py {task_id} signoff --by reviewer --sha "
+            "<reviewed-sha>` — that writes the `signoff:` marker, leaves the card in `review`, "
+            "and the gate lands and closes it after Andrew releases it. A card that must not "
+            "land is closed with the gate's own refusal marker (`release-gate refused: …`), "
+            "and Andrew can override in writing (`approve` on the card). A repo with no "
+            "release gate is never fenced and still completes normally."
+        )
+
+
 RELEASE_GATE_AUTHOR = "release-gate"
 _SIGNOFF_MARKER_LIKE = "signoff:%"
 _RELEASE_MARKER_LIKE = "release:%"
@@ -3788,9 +3824,238 @@ def signed_off_completion_gate(
     raise SignedOffCardError(task_id, by=by, sha=sha)
 
 
+_REFUSAL_MARKER_LIKE = "release-gate refused%"
+_GATE_POLICY_REPO_RE = re.compile(r"^repo:\s*([^\s#]+)\s*$", re.MULTILINE)
+_DEFAULT_GATE_APPROVERS = ("andrew", "U0ANY8LJSPR")
+_OVERRIDE_WORDS = frozenset({"approve", "approved", "deploy", "override", "ship"})
+
+
+def _kanban_config() -> dict:
+    """The ``kanban:`` section, or ``{}`` when config cannot be read."""
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+    except Exception:  # a config that will not load must not fence the board
+        return {}
+    section = cfg.get("kanban") if isinstance(cfg, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
+def release_gate_policies() -> list:
+    """Every release gate this host runs: ``[{"repo", "root", "policy"}]``.
+
+    The pointer list is config (``kanban.release_gate_policies``) and each entry names the
+    gated repo's own ``release-gate.yaml``. The repo a gate serves is therefore read from
+    the gate's policy file, never copied into Hermes config, where the two would drift.
+    The root is that file's directory — how ``scripts/release_gate/gate.py:repo_root``
+    resolves the checkout it releases. An entry that cannot be read is skipped: the pointer
+    is the switch, and a broken pointer must not fence cards on an ungated repo.
+    """
+    raw = _kanban_config().get("release_gate_policies") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    policies = []
+    for entry in raw:
+        path = str(entry or "").strip()
+        if not path:
+            continue
+        try:
+            with open(path, encoding="utf-8-sig") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        match = _GATE_POLICY_REPO_RE.search(text)
+        if not match:
+            continue
+        policies.append({
+            "repo": match.group(1),
+            "root": os.path.dirname(os.path.abspath(path)),
+            "policy": path,
+        })
+    return policies
+
+
+def _norm_repo(value) -> str:
+    """``agh3/agh3-ai-os`` out of a name, an https URL or a git@ remote."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = text.rstrip("/")
+    text = re.sub(r"\.git$", "", text)
+    text = re.sub(r"^git@[^:]+:", "", text)
+    text = re.sub(r"^[a-z]+://[^/]+/", "", text, flags=re.IGNORECASE)
+    return text.strip("/").lower()
+
+
+def _repo_matches(policy_repo: str, declared: str) -> bool:
+    """A card may name the repo fully (``agh3/agh3-ai-os``) or by its bare name."""
+    left, right = _norm_repo(policy_repo), _norm_repo(declared)
+    if not left or not right:
+        return False
+    return left == right or left.endswith("/" + right) or right.endswith("/" + left)
+
+
+def _declared_repo(conn: sqlite3.Connection, task_id: str) -> str:
+    """The repo the card declares for its work, from its newest run metadata.
+
+    ``repo``/``repository`` in review or completion metadata is how a card opts into the
+    gated path before any gate pass has seen it. It is a declaration, not a trust anchor:
+    it can only ever *add* fencing, never lift it.
+    """
+    rows = conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? AND metadata IS NOT NULL "
+        "ORDER BY id DESC LIMIT 3",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        meta = _json_dict(_row_get(row, "metadata"))
+        for key in ("repo", "repository"):
+            declared = _norm_repo(meta.get(key))
+            if declared:
+                return declared
+    return ""
+
+
+def _workspace_gate(conn: sqlite3.Connection, task_id: str, policies: list):
+    """The policy whose checkout holds this card's worktree, if any."""
+    if not policies:
+        return None
+    row = conn.execute(
+        "SELECT workspace_path FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    raw = str(_row_get(row, "workspace_path") or "").strip()
+    if not raw:
+        return None
+    path = os.path.normcase(os.path.abspath(raw))
+    for policy in policies:
+        root = os.path.normcase(os.path.abspath(policy["root"]))
+        if path == root or path.startswith(root + os.sep):
+            return policy
+    return None
+
+
+def _release_gate_evidence(conn: sqlite3.Connection, task_id: str, policies: list):
+    """Which release gate owns this card's landing path, or ``None``.
+
+    A card has no repo column, so the gated test is built from local facts only:
+    the gate's own comment (``release-gate`` is a monopoly author in
+    ``scripts/release_gate/gate.py:_trusted``, so *any* body under that author means the
+    gate serves this card's repo — this is the signal all five stranded cards carried),
+    then a repo the card declares, then a checkout the card's worktree lives in.
+    """
+    seen = conn.execute(
+        "SELECT 1 FROM task_comments WHERE task_id = ? AND author = ? LIMIT 1",
+        (task_id, RELEASE_GATE_AUTHOR),
+    ).fetchone()
+    if seen is not None:
+        declared = _declared_repo(conn, task_id)
+        repo = declared
+        for policy in policies:
+            if _repo_matches(policy["repo"], declared):
+                repo = policy["repo"]
+                break
+        return {"repo": repo, "source": "gate-comment"}
+    declared = _declared_repo(conn, task_id)
+    for policy in policies:
+        if _repo_matches(policy["repo"], declared):
+            return {"repo": policy["repo"], "source": "declared-repo"}
+    workspace = _workspace_gate(conn, task_id, policies)
+    if workspace is not None:
+        return {"repo": workspace["repo"], "source": "workspace"}
+    return None
+
+
+def _recorded_verdict(conn: sqlite3.Connection, task_id: str) -> bool:
+    """A trusted gate marker that settles the card: verdict, release, or a refusal."""
+    for pattern in (_SIGNOFF_MARKER_LIKE, _RELEASE_MARKER_LIKE, _REFUSAL_MARKER_LIKE):
+        if _gate_comment(conn, task_id, pattern) is not None:
+            return True
+    return False
+
+
+def _operator_override(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Andrew's own word, recorded on the card, that closes it without the gate.
+
+    The approvers are config (``kanban.release_gate_approvers``), defaulting to Andrew's
+    two identities — the same pair ``release-gate.yaml`` lists under ``approver.authors``.
+    An agent comment never counts, including a `release-gate:` notice (that author is
+    filtered out above) and any profile name (never in the list).
+    """
+    raw = _kanban_config().get("release_gate_approvers")
+    if raw is None:
+        raw = list(_DEFAULT_GATE_APPROVERS)
+    if isinstance(raw, str):
+        raw = [raw]
+    names = [str(name).strip().lower() for name in raw or [] if str(name).strip()]
+    if not names:
+        return False
+    placeholders = ",".join("?" for _ in names)
+    rows = conn.execute(
+        "SELECT author, body FROM task_comments WHERE task_id = ? "
+        f"AND lower(author) IN ({placeholders}) ORDER BY id DESC LIMIT 5",
+        (task_id, *names),
+    ).fetchall()
+    for row in rows:
+        body = str(_row_get(row, "body") or "").strip()
+        if not body:
+            continue
+        first = re.split(r"[\s,.:;!]+", body, maxsplit=1)[0].strip().lower()
+        if first in _OVERRIDE_WORDS:
+            return True
+    return False
+
+
+def verdict_required_completion_gate(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    force: bool = False,
+) -> None:
+    """Refuse to complete a gated card that carries no recorded verdict.
+
+    The other half of ``signed_off_completion_gate``. That fence stops the
+    "sign off, then complete" order; every strand on 2026-12-08 happened the other way
+    round — the card was completed with *nothing* on it, so the gate had no verdict to
+    release and the work sat on an unmerged branch while the board read ``done``
+    (t_33763a94, t_18e0e94f, t_bf2e02f9 and two more). A fence that only refuses a card
+    already holding a signoff cannot see that, so this one requires one instead.
+
+    A gated card completes only with a trusted gate marker that settles it — the
+    `signoff:` verdict, the `release:` marker the gate writes when it lands the work, or
+    the gate's own `release-gate refused:` refusal — or with Andrew's word on the card.
+    Everything else is refused before any write, so the card and its run stay open for
+    the correct transition; only the `completion_blocked_no_verdict` audit event lands.
+
+    ``force=True`` stays the operator's abandonment override and the agent-facing
+    ``kanban_complete`` tool passes no such flag. A repo with no gate produces no
+    evidence, so it is never fenced: ``hermes-agent`` and ``agent-dashboard`` still land
+    through ``push-approved``, which needs ``done``.
+    """
+    if force:
+        return
+    policies = release_gate_policies()
+    evidence = _release_gate_evidence(conn, task_id, policies)
+    if evidence is None:
+        return
+    if _recorded_verdict(conn, task_id):
+        return
+    if _operator_override(conn, task_id):
+        return
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "completion_blocked_no_verdict",
+            {"repo": evidence["repo"], "source": evidence["source"]},
+        )
+    raise MissingVerdictError(
+        task_id, repo=evidence["repo"], source=evidence["source"],
+    )
+
+
 def _prior_reviewer(conn: sqlite3.Connection, task_id: str):
     """Reviewer recorded by the latest ``changes_requested`` run's event.
-    ``None`` = first review (no such run); ``False`` = a run exists but its
     provenance is missing/malformed."""
     changes_run = conn.execute(
         "SELECT id FROM task_runs "

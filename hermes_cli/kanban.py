@@ -992,6 +992,11 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 # override and is honoured inside the gate.
                 fail_msg[tid] = f"cannot complete {tid}: {signed_off_err}"
                 return False
+            except kb.MissingVerdictError as no_verdict_err:
+                # The complement: a gated card with nothing on it. Nothing was
+                # mutated; the refusal names the signoff command that fixes it.
+                fail_msg[tid] = f"cannot complete {tid}: {no_verdict_err}"
+                return False
             if not done:
                 # complete_task returns bare False for a dependency refusal too;
                 # name the open parents instead of claiming the id is unknown.

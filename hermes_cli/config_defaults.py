@@ -1906,6 +1906,18 @@ DEFAULT_CONFIG = {
         # Human used when kanban_escalate omits `target`. "" = the only configured route, else the
         # call fails with "escalation needs a target".
         "default_escalation_target": "",
+        # Paths to the `release-gate.yaml` of every repo whose landing path is a release
+        # gate (`scripts/release.py`). Each file's own `repo:` line is read, so the gate's
+        # policy stays the single source of truth for which repos are gated. A card on a
+        # gated repo cannot be completed without a recorded verdict (`signoff:`), the gate's
+        # own `release:`/`release-gate refused:` marker, or Andrew's written override —
+        # `complete_task` refuses it in the kernel rather than trusting a paragraph. Empty =
+        # no repo is gated: every card completes as before, which is what `hermes-agent` and
+        # `agent-dashboard` need because they land through `push-approved` (needs `done`).
+        "release_gate_policies": [],
+        # Comment authors whose written word overrides the gated-completion fence. Andrew's
+        # own identities only: an agent profile name here would let a desk override itself.
+        "release_gate_approvers": ["andrew", "U0ANY8LJSPR"],
     },
     # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
