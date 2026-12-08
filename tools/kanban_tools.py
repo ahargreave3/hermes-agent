@@ -788,6 +788,15 @@ def _handle_complete(args: dict, **kw) -> str:
                 expected_run_id=_worker_run_id(tid))
         except kb.ReviewVerdictError as verdict_err:
             return tool_error("kanban_complete refused: " + str(verdict_err))
+        # Signed-off fence (t_ee8107b9): a card the release gate has already
+        # approved carries its `signoff:` comment and must stay in `review` — that
+        # is the only column the gate releases from. Kernel-enforced, not advice.
+        try:
+            kb.signed_off_completion_gate(conn, tid)
+        except kb.SignedOffCardError as signed_off_err:
+            return tool_error(
+                "kanban_complete refused: " + str(signed_off_err) +
+                " Hand it back with kanban_request_review instead.")
         try:
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
@@ -833,6 +842,10 @@ def _handle_complete(args: dict, **kw) -> str:
             # stays open for a corrected retry.
             return tool_error(
                 "kanban_complete refused: " + str(verdict_err))
+        except kb.SignedOffCardError as signed_off_err:
+            return tool_error(
+                "kanban_complete refused: " + str(signed_off_err) +
+                " Hand it back with kanban_request_review instead.")
         task = kb.get_task(conn, tid)
         if not ok:
             # complete_task reports every refusal as bare False; a reopened or

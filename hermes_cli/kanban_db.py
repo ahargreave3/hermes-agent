@@ -2639,6 +2639,35 @@ class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
 
+class SignedOffCardError(ValueError):
+    """``complete_task`` refused: the card carries the release gate's ``signoff:``
+    verdict and the gate has not released it.
+
+    Only a release gate writes that comment, so its presence *is* the gated-repo
+    test — no repo lookup is needed in the kernel. Approving a gated card is
+    ``signoff``, which leaves the card in ``review`` because that is the only
+    column the gate reads; ``done`` cannot be reopened, so completing a signed-off
+    card is the silent-release-loss bug this fence exists to stop (four reviewer
+    completions on 2026-12-08 read `done` while ``main`` stayed put). A
+    ``ValueError`` so tool error handlers treat it as recoverable: nothing was
+    mutated and the run stays open for the correct transition.
+    """
+
+    def __init__(self, task_id: str, *, by: str = "", sha: str = ""):
+        self.task_id = task_id
+        detail = ""
+        if sha:
+            detail = f" ({by or 'a desk'} approved {sha[:12]})"
+        super().__init__(
+            f"{task_id} carries a release-gate `signoff:` verdict{detail}, so this card is "
+            "gated and must stay in `review` — the release gate reads only that column, and "
+            "`done` cannot be reopened, so completing it strands the approved work. Leave the "
+            "card in `review` (hand it back with kanban_request_review); the gate completes it "
+            "after Andrew releases it. A repo with no release gate has no signoff verdict and "
+            "still completes normally."
+        )
+
+
 class LiveClaimError(ValueError):
     """``complete_task`` refused: the task is ``running`` under a live claim and
     the caller neither owns its run (``expected_run_id``) nor passed ``force``.
@@ -2726,6 +2755,9 @@ def complete_task(
         conn, task_id, summary=summary, metadata=metadata,
         expected_run_id=expected_run_id, force=force,
     )
+    # A signed-off gated card is released from `review` by the gate, never closed
+    # by the desk: `done` is the column the gate cannot read.
+    signed_off_completion_gate(conn, task_id, force=force)
     _gate_undelivered_escalation(conn, task_id, force=force)
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
@@ -3689,6 +3721,71 @@ def request_review(
             _discard_staged_copies(staged_copies, staged_copies[0].parent)
         raise
     return _ret(True)
+
+
+RELEASE_GATE_AUTHOR = "release-gate"
+_SIGNOFF_MARKER_LIKE = "signoff:%"
+_RELEASE_MARKER_LIKE = "release:%"
+_SIGNOFF_PAYLOAD_RE = re.compile(r"^signoff:\s*(\{.*\})\s*$", re.DOTALL)
+
+
+def _gate_comment(conn: sqlite3.Connection, task_id: str, body_like: str):
+    """The newest comment on *task_id* written by the release gate itself."""
+    return conn.execute(
+        "SELECT body FROM task_comments WHERE task_id = ? AND author = ? "
+        "AND ltrim(body) LIKE ? ORDER BY id DESC LIMIT 1",
+        (task_id, RELEASE_GATE_AUTHOR, body_like),
+    ).fetchone()
+
+
+def signed_off_completion_gate(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    force: bool = False,
+) -> None:
+    """Refuse to complete a card the release gate has signed off and not released.
+
+    Approving a gated card is the gate's ``signoff`` transition, and it leaves the
+    card in ``review`` on purpose: the gate releases only from that column, and
+    ``done`` cannot be reopened. The reviewer desk completed four such cards on
+    2026-12-08 instead, so `main` silently stayed put while the board read `done`
+    — written guidance had already failed three times, which is why this is a
+    kernel fence and not another paragraph of instructions. (The gate-side
+    recovery for cards already closed this way is a separate change, t_18e0e94f.)
+
+    Detection is the gate's own comment, which is what makes the gated-repo test
+    exact: ``SIGNOFF_PREFIX``/``GATE_AUTHOR`` are the gate's monopoly (``_trusted``
+    in ``scripts/release_gate/gate.py`` accepts no other author), so a card with a
+    trusted ``signoff:`` marker is a gated card, and an ungated card can never
+    match. A trusted ``release:`` marker means the gate has already pushed `main`
+    and is performing its own closing transition — that completion is allowed, and
+    refusing it would leave a released card stuck in ``review``.
+
+    ``force=True`` stays the operator override (``hermes kanban complete --force``);
+    the agent-facing ``kanban_complete`` tool exposes no such parameter, so the desk
+    cannot take it. The refusal is auditable: a ``completion_blocked_signed_off``
+    event lands before the raise and the card is otherwise untouched.
+    """
+    if force:
+        return
+    verdict = _gate_comment(conn, task_id, _SIGNOFF_MARKER_LIKE)
+    if verdict is None:
+        return
+    if _gate_comment(conn, task_id, _RELEASE_MARKER_LIKE) is not None:
+        return
+    by, sha = "", ""
+    match = _SIGNOFF_PAYLOAD_RE.match(str(_row_get(verdict, "body") or "").strip())
+    if match:
+        payload = _json_dict(match.group(1))
+        by = str(payload.get("by") or "")
+        sha = str(payload.get("sha") or "")
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "completion_blocked_signed_off",
+            {"by": by, "sha": sha},
+        )
+    raise SignedOffCardError(task_id, by=by, sha=sha)
 
 
 def _prior_reviewer(conn: sqlite3.Connection, task_id: str):
