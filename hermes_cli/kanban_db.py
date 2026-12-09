@@ -105,6 +105,24 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
     return (result.stdout or "").strip() or None
 
 
+def _git_ok(cwd: Path, *args: str, timeout: int = 30) -> bool:
+    """Run ``git -C cwd args`` and report the exit status.
+
+    ``_git_out`` cannot answer existence questions: ``git cat-file -e`` and
+    ``git merge-base --is-ancestor`` are silent on success, so an empty stdout
+    means "yes" there and "failed" for every other consumer.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True, stdin=subprocess.DEVNULL, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout, check=False,
+        )
+    except Exception:
+        return False
+    return result.returncode == 0
+
+
 # --- Constants ---
 
 VALID_INITIAL_STATUSES = {"running", "blocked"}
@@ -3009,6 +3027,128 @@ def _card_carried_diff(conn: sqlite3.Connection, task_id: str) -> bool:
     return False
 
 
+# Run-metadata keys a reviewer may use to point the gate at the checkout that holds
+# the commit it stamped. Absolute paths only: this can only ever make the gate
+# stricter, and a relative value would resolve against whatever cwd the gateway
+# happens to have rather than against the card's work.
+_VERDICT_REPO_METADATA_KEYS = ("workspace", "workspace_path")
+
+
+def _verdict_repo_candidates(conn: sqlite3.Connection, task_id: str) -> list[Path]:
+    """Checkouts that could hold this card's commit.
+
+    The card's own ``workspace_path`` first — for a project-linked card that is
+    the worktree the work was done in — then any absolute checkout path the
+    reviewer declared in run metadata. Nothing outside the card is consulted:
+    resolving a card's sha against an unrelated checkout would refuse a verdict
+    that is entirely valid in its own repo.
+    """
+    candidates: list[Path] = []
+    row = conn.execute(
+        "SELECT workspace_path FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    raw = str(_row_get(row, "workspace_path") or "").strip()
+    if raw:
+        candidates.append(Path(os.path.expanduser(raw)))
+    rows = conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? AND metadata IS NOT NULL "
+        "ORDER BY id DESC LIMIT 3",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        meta = _json_dict(_row_get(row, "metadata"))
+        for key in _VERDICT_REPO_METADATA_KEYS:
+            declared = str(meta.get(key) or "").strip()
+            expanded = os.path.expanduser(declared)
+            if declared and os.path.isabs(expanded):
+                candidates.append(Path(expanded))
+    return candidates
+
+
+def _verdict_repo(conn: sqlite3.Connection, task_id: str) -> Optional[Path]:
+    """The git checkout a stamped commit must resolve in, or ``None``.
+
+    ``None`` means the card has no checkout on this host — no ``workspace_path``,
+    the workspace is gone, or it is not inside a git repository. The gate then
+    keeps its shape-only rule rather than refusing a verdict it cannot check
+    either way; ``push-approved`` still refuses such a sha at landing time.
+    """
+    seen: set[str] = set()
+    for candidate in _verdict_repo_candidates(conn, task_id):
+        try:
+            key = os.path.normcase(os.path.abspath(candidate))
+        except Exception:
+            continue
+        if key in seen or not os.path.isdir(candidate):
+            continue
+        seen.add(key)
+        top = _git_out(candidate, "rev-parse", "--show-toplevel")
+        if top:
+            return Path(top)
+    return None
+
+
+def _git_branch_refs(repo: Path, branch: str) -> list[str]:
+    """Refs that answer for ``branch``: the local head and any remote-tracking copy."""
+    refs: list[str] = []
+    if _git_ok(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
+        refs.append(f"refs/heads/{branch}")
+    out = _git_out(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/")
+    suffix = f"/{branch}"
+    for line in (out or "").splitlines():
+        name = line.strip()
+        if name.endswith(suffix) and not name.endswith("/HEAD"):
+            refs.append(name)
+    return refs
+
+
+def _review_verdict_commit_problems(
+    conn: sqlite3.Connection, task_id: str, md: dict,
+) -> list[str]:
+    """Resolve a stamped ``commit``/``branch`` against the card's checkout.
+
+    The shape check upstream only proves 40 lowercase hex characters, so a
+    padded abbreviation or an invented sha passed the fence and the card went to
+    ``done`` (t_93841495: ``7d5ce65e49a…b9c0``, the base commit with a fabricated
+    tail, stamped against ``branch: main``; ``push-approved`` then refused it).
+
+    Nothing here runs unless a ``commit`` is present at all: a side-effect card
+    carries no sha and keeps the shape-only behaviour. When no checkout can be
+    resolved the sha is left unverified rather than refused — see ``_verdict_repo``.
+    """
+    commit = md.get("commit")
+    if commit is None or not (
+        isinstance(commit, str) and _REVIEW_VERDICT_COMMIT_RE.match(commit)
+    ):
+        return []
+    repo = _verdict_repo(conn, task_id)
+    if repo is None:
+        return []
+    if not _git_ok(repo, "cat-file", "-e", f"{commit}^{{commit}}"):
+        return [
+            f"metadata.commit {commit} is not a commit in {repo} "
+            f"(`git cat-file -e {commit}^{{commit}}` failed), so the sha does not exist there"
+        ]
+    branch = md.get("branch")
+    if not (isinstance(branch, str) and branch.strip()):
+        # A commit with no branch cannot be landed by `push-approved`; on a code
+        # card the missing-branch problem is already reported upstream.
+        return []
+    branch = branch.strip()
+    refs = _git_branch_refs(repo, branch)
+    if not refs:
+        return [
+            f"metadata.branch {branch!r} does not exist in {repo}, "
+            f"so commit {commit} is not on it"
+        ]
+    if not any(_git_ok(repo, "merge-base", "--is-ancestor", commit, ref) for ref in refs):
+        return [
+            f"metadata.branch {branch!r} does not contain commit {commit} in {repo} "
+            f"(the work is on a different branch)"
+        ]
+    return []
+
+
 def review_verdict_problems(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3022,6 +3162,10 @@ def review_verdict_problems(
 
     Only ``summary`` satisfies the length rule — ``result`` and
     ``metadata['summary']`` are ignored, which is the loophole being closed.
+
+    A stamped ``commit`` is also resolved against the card's own checkout, so a
+    sha that only *looks* like a sha cannot close the card (see
+    :func:`_review_verdict_commit_problems`).
     """
     if not is_review_verdict_completion(conn, task_id, expected_run_id):
         return []
@@ -3065,6 +3209,7 @@ def review_verdict_problems(
     if missing:
         problems.append("metadata is missing " + ", ".join(missing))
     problems.extend(invalid)
+    problems.extend(_review_verdict_commit_problems(conn, task_id, md))
     return problems
 
 
