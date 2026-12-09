@@ -1984,10 +1984,13 @@ def dispatch_profile_allowlist_summary() -> str:
 
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     rows = conn.execute(
-        "SELECT DISTINCT assignee FROM tasks "
+        "SELECT id, assignee FROM tasks "
         "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
         (status,),
     ).fetchall()
+    # A signed-off card is waiting on a human; telemetry must not call it "stuck
+    # work with an idle dispatcher" when the dispatcher is correctly not claiming it.
+    rows = [row for row in rows if _kb.signed_off_awaiting_release(conn, row["id"]) is None]
     if not rows:
         return False
     profile_exists = _profile_exists_fn()
@@ -2470,12 +2473,22 @@ def _tick_spawn_budget(
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
-    return conn.execute(
+    """Unclaimed rows of one lane in dispatch order, minus cards a human owes.
+
+    This is the dispatch-eligibility point for both lanes: every row that reaches
+    :func:`_dispatch_lane_task` (and every row the review-budget reservation counts
+    in :func:`_any_spawnable_review`) comes from here. A card the release gate has
+    signed off is waiting on Andrew's word, not on a desk — the gate releases only
+    from ``review``, so claiming it (``review -> running``) moves it out from under
+    the only reader that can land it, and the card thrashes instead of releasing
+    (t_19e0f24f, 2026-12-09). It must stay put until the gate releases it.
+    """
+    rows = conn.execute(
         "SELECT id, assignee FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
+    return [row for row in rows if _kb.signed_off_awaiting_release(conn, row["id"]) is None]
 
 
 def _any_spawnable_review(
