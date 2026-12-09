@@ -226,12 +226,16 @@ def test_gateway_timeout_ping_drops_the_retry_claim_when_nothing_is_queued():
     from gateway.kanban_watchers_common import kanban_retry_queued
 
     ev = SimpleNamespace(kind="timed_out", payload={"limit_seconds": 600})
-    done = SimpleNamespace(head="Kanban t_x", task=SimpleNamespace(status="done"))
+    # The record carries title + card_link on every kind (ping commit); a fake without
+    # them is stale, not a renderer contract.
+    done = SimpleNamespace(head="Kanban t_x", title="Kanban t_x", card_link="",
+                           task=SimpleNamespace(status="done"))
     text, _handoff, _detail = _fmt_timed_out(ev, done)
     assert "no retry was queued" in text
     assert "retried automatically" not in text
 
-    queued = SimpleNamespace(head="Kanban t_x", task=SimpleNamespace(status="ready"))
+    queued = SimpleNamespace(head="Kanban t_x", title="Kanban t_x", card_link="",
+                             task=SimpleNamespace(status="ready"))
     text, _handoff, _detail = _fmt_timed_out(ev, queued)
     assert "retried automatically" in text
 
