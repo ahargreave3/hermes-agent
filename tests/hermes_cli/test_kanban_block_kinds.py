@@ -119,8 +119,9 @@ def test_dependency_block_with_terminal_parents_parks_then_escalates(
     """A ``dependency`` block whose parents are all terminal can never be
     satisfied by ``recompute_ready``: it must park in ``blocked`` as
     ``needs_input`` (no ``dependency_wait``, no re-promotion), say so on the
-    CLI, and count toward the loop breaker so a re-block after an unblock
-    reaches ``triage``."""
+    CLI, and count toward the loop breaker — but the escalation stays in
+    ``blocked``, because a re-kinded ``dependency`` is a ``needs_input`` and a
+    human-waiting card must never be handed to the decomposer's triage queue."""
     with kbc.connect_closing() as conn:
         parent = kb.create_task(conn, title="already-done-parent", assignee="worker")
         with kb.write_txn(conn):
@@ -145,9 +146,43 @@ def test_dependency_block_with_terminal_parents_parks_then_escalates(
         assert kb.unblock_task(conn, child)
         assert kb.claim_task(conn, child, claimer="worker") is not None
         assert kb.block_task(conn, child, reason="still waiting", kind="dependency")
-        assert kb.get_task(conn, child).status == "triage"
+        # Escalated, not triaged: the card is waiting on a human, and triage is
+        # the decomposer's inbox (t_19e0f24f fanout incident).
+        escalated = kb.get_task(conn, child)
+        assert escalated.status == "blocked"
+        assert escalated.block_kind == "needs_input"
         loop = [e for e in kb.list_events(conn, child) if e.kind == "block_loop_detected"][-1].payload
         assert loop["recurrences"] == kb.BLOCK_RECURRENCE_LIMIT
+        assert loop["escalated"] is True
+
+
+def test_repeated_needs_input_block_stays_blocked_not_triage(kanban_home: Path) -> None:
+    """A card that keeps parking on a human decision stays ``blocked`` across the
+    loop limit, and its own children never gate it.
+
+    This is the shape of t_19e0f24f: signed off, waiting on Andrew's word, blocked
+    twice. Routing it to ``triage`` let the auto-decomposer fan it out, and the
+    root was then linked under every child — ``promote_task`` refuses while a
+    parent is unfinished, so the card could never be promoted back to ``review``.
+    """
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, title="land the approved fix")
+        for _ in range(kb.BLOCK_RECURRENCE_LIMIT + 1):
+            assert kb.block_task(conn, tid, reason="Andrew's approval word", kind="needs_input")
+            assert kb.get_task(conn, tid).status == "blocked"
+            assert kb.awaiting_human_release(conn, tid)
+            assert kb.unblock_task(conn, tid)
+            assert kb.claim_task(conn, tid, claimer="worker") is not None
+        # One more park: past the limit, still blocked, never triaged.
+        assert kb.block_task(conn, tid, reason="Andrew's approval word", kind="needs_input")
+        assert kb.get_task(conn, tid).status == "blocked"
+        # No children were ever minted, so nothing gates the card.
+        assert kb.child_ids(conn, tid) == []
+        ok, err = kb.promote_task(conn, tid, actor="sysadmin", reason="approved")
+        assert ok, err
+        assert kb.get_task(conn, tid).status == "ready"
+        assert kb.request_review(conn, tid, summary="done") is True
+        assert kb.get_task(conn, tid).status == "review"
 
 
 def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(

@@ -495,7 +495,7 @@ def _fmt_changes_requested(ev, n) -> tuple:
 
 
 def _fmt_block_loop_detected(ev, n) -> tuple:
-    """Re-blocked for the same cause past the limit and routed to `triage`.
+    """Re-blocked for the same cause past the limit, then escalated or routed to `triage`.
 
     It emits no blocked/status event, so ping loudly here. A repeated-block
     circuit breaker establishes that orchestration attention is needed; it
@@ -503,11 +503,18 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
     neutral orchestration wording unless the block was typed as a genuine
     owner-input request (`needs_input`, the only kind that carries a concrete
     question for the owner).
+
+    ``escalated`` in the payload means the card stayed in ``blocked`` instead of
+    being moved to ``triage`` (``needs_input``/``capability`` — the decomposer
+    must not touch a card waiting on a human), so the ping must not claim a
+    triage move that did not happen.
     """
     kind = _payload(ev, "kind")
     decision = kind == "needs_input"
+    escalated = bool(_payload(ev, "escalated"))
     msg = t(
-        "gateway.kanban.ping.triage", head=n.head, title=n.title,
+        "gateway.kanban.ping.escalated" if escalated else "gateway.kanban.ping.triage",
+        head=n.head, title=n.title,
         why=t("gateway.kanban.ping.triage_decision" if decision else "gateway.kanban.ping.triage_attention"),
         recurrences=_clip(ev, "recurrences", "gateway.kanban.ping.triage_recurrences", 200),
         reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160),

@@ -680,6 +680,24 @@ def test_block_loop_owner_input_keeps_decision_wording():
     assert "Which API key should this use?" in msg
 
 
+def test_block_loop_escalated_human_kind_does_not_claim_a_triage_move():
+    """A `needs_input`/`capability` loop now stays in `blocked` (triage is the
+    decomposer's inbox), so the ping must say escalated rather than claim it was
+    routed to a column the card never entered."""
+    payload = {
+        "reason": "Andrew's approval word",
+        "kind": "needs_input",
+        "recurrences": 2,
+        "limit": kb.BLOCK_RECURRENCE_LIMIT,
+        "escalated": True,
+    }
+    msg = _fmt_block_loop(payload)
+    assert "Stays BLOCKED" in msg
+    assert "TRIAGE" not in msg
+    assert "needs a human decision" in msg
+    assert "Andrew's approval word" in msg
+
+
 # ---------------------------------------------------------------------------
 # Handoffs that hand a decision back to the origin must wake it, not only ping
 # it: `review_requested` (implementation done, waiting for a reviewer) and

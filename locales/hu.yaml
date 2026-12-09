@@ -254,6 +254,7 @@ gateway:
       implementer_suffix: " → megvalósító: @{implementer}"
       changes_requested: "🛑 {board_tag}Kanban {task_id} — {title} átnézése módosítást kért/BLOKK: {reason}{provenance}\nCard: {card_link}"
       triage: "🛑 {head} — {title} TRIAGE-ba került — {why}{recurrences}{reason}\nCard: {card_link}"
+      escalated: "🛑 {head} — {title}\nStays BLOCKED — {why}{recurrences}{reason}\nCard: {card_link}"
       triage_decision: "emberi döntés kell"
       triage_attention: "orkesztrációs figyelmet igényel"
       triage_recurrences: " ({value}x blokkolva ugyanazon ok miatt)"

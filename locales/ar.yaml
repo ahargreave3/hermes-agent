@@ -251,6 +251,7 @@ gateway:
       implementer_suffix: " → المنفّذ @{implementer}"
       changes_requested: "🛑 {board_tag}كانبان {task_id} — {title}: طلبت المراجعة تغييرات/حظر: {reason}{provenance}\nCard: {card_link}"
       triage: "🛑 {head} — {title} أُحيلت إلى الفرز (TRIAGE) — {why}{recurrences}{reason}\nCard: {card_link}"
+      escalated: "🛑 {head} — {title}\nStays BLOCKED — {why}{recurrences}{reason}\nCard: {card_link}"
       triage_decision: "تحتاج قرارًا بشريًا"
       triage_attention: "لانتباه المنسّق"
       triage_recurrences: " (حُظرت {value} مرات لنفس السبب)"

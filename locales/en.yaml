@@ -257,6 +257,7 @@ gateway:
       implementer_suffix: " → implementer @{implementer}"
       changes_requested: "🛑 {board_tag}Kanban {task_id} — {title}: review requested changes/BLOCK: {reason}{provenance}\nCard: {card_link}"
       triage: "🛑 {head} — {title}\nRouted to TRIAGE — {why}{recurrences}{reason}\nCard: {card_link}"
+      escalated: "🛑 {head} — {title}\nStays BLOCKED — {why}{recurrences}{reason}\nCard: {card_link}"
       triage_decision: "needs a human decision"
       triage_attention: "for orchestration attention"
       triage_recurrences: " (blocked {value}x for the same cause)"

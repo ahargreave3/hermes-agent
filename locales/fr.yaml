@@ -277,6 +277,7 @@ gateway:
       implementer_suffix: " → implémenteur @{implementer}"
       changes_requested: "🛑 {board_tag}Kanban {task_id} — {title} : la revue a demandé des modifications/BLOCK : {reason}{provenance}\nCard: {card_link}"
       triage: "🛑 {head} — {title} envoyée en TRIAGE — {why}{recurrences}{reason}\nCard: {card_link}"
+      escalated: "🛑 {head} — {title}\nStays BLOCKED — {why}{recurrences}{reason}\nCard: {card_link}"
       triage_decision: "nécessite une décision humaine"
       triage_attention: "à l'attention de l'orchestration"
       triage_recurrences: " (bloquée {value} fois pour la même cause)"

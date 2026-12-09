@@ -251,6 +251,7 @@ gateway:
       implementer_suffix: " → виконавець @{implementer}"
       changes_requested: "🛑 {board_tag}Kanban {task_id} — {title}: рев'ю вимагає змін/BLOCK: {reason}{provenance}\nCard: {card_link}"
       triage: "🛑 {head} — {title} передано в TRIAGE — {why}{recurrences}{reason}\nCard: {card_link}"
+      escalated: "🛑 {head} — {title}\nStays BLOCKED — {why}{recurrences}{reason}\nCard: {card_link}"
       triage_decision: "потрібне рішення людини"
       triage_attention: "потребує уваги оркестрації"
       triage_recurrences: " (заблоковано {value}x з тієї ж причини)"

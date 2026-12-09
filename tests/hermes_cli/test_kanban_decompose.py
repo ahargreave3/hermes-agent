@@ -250,3 +250,267 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert outcome.ok is False
 
 
+
+
+# ---------------------------------------------------------------------------
+# Human-waiting cards are never decomposed (t_19e0f24f)
+# ---------------------------------------------------------------------------
+
+
+def _triage_with_human_block(conn, title: str = "land the approved fix") -> str:
+    """A triage card that carries a human-waiting block record.
+
+    Written straight to the columns because the live route (block twice ->
+    escalation) now parks such a card in ``blocked`` instead of ``triage``;
+    this is the legacy/hand-moved shape the decomposer still has to refuse.
+    """
+    tid = kb.create_task(conn, title=title, assignee="dev", triage=True)
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET block_kind = 'needs_input', block_recurrences = 2, "
+            "block_reason = 'waiting on Andrew', block_resolution = 'Andrew says go' "
+            "WHERE id = ?", (tid,),
+        )
+    return tid
+
+
+def test_human_blocked_triage_card_is_not_decomposed(kanban_home):
+    """A card waiting on a human is refused BEFORE the aux call, and flagged so
+    the caller parks it back in ``blocked``."""
+    with kbc.connect() as conn:
+        tid = _triage_with_human_block(conn)
+
+    patches = _patch_list_profiles(["orchestrator", "dev"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(jsonlib.dumps({"fanout": True})) as aux:
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok is False
+    assert outcome.restore_blocked is True
+    assert "needs_input" in outcome.reason
+    assert aux.called is False, "no aux LLM call may be spent on a human-waiting card"
+    with kbc.connect() as conn:
+        assert kb.child_ids(conn, tid) == []
+        assert kb.get_task(conn, tid).status == "triage"
+
+        # The dispatcher's recovery: back to blocked, block record intact.
+        assert kb.restore_human_blocked(conn, tid, reason=outcome.reason) is True
+        restored = kb.get_task(conn, tid)
+        assert (restored.status, restored.block_kind) == ("blocked", "needs_input")
+        assert restored.block_resolution == "Andrew says go"
+        # Idempotent: a second restore is a no-op, not a second status event.
+        assert kb.restore_human_blocked(conn, tid) is False
+
+
+def test_signed_off_card_is_not_decomposed(kanban_home):
+    """The release gate reads only ``review``, so a signed-off card must not be
+    fanned out from triage (the gate would never see the release again)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="land the signed-off fix", triage=True)
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+            (tid, "release-gate", 'signoff: {"by": "reviewer", "sha": "%s"}' % ("a" * 40), 1),
+        )
+
+    patches = _patch_list_profiles(["orchestrator"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(jsonlib.dumps({"fanout": True})) as aux:
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok is False and outcome.restore_blocked is True
+    assert "release gate" in outcome.reason
+    assert aux.called is False
+
+
+# ---------------------------------------------------------------------------
+# Duplicate pre-check (t_d44d56ae vs t_31df0bbc)
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_child_is_detected_not_minted(kanban_home):
+    """A child whose title covers a card already on the board is dropped and
+    reported; the rest of the fan-out still lands."""
+    with kbc.connect() as conn:
+        existing = kb.create_task(conn, title="Re-run full test suite on rebased passclock tree")
+        tid = kb.create_task(conn, title="land the passclock fix", triage=True)
+
+    payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "split",
+        "tasks": [
+            {"title": "Re-run full test suite", "body": "again", "assignee": "dev", "parents": []},
+            {"title": "Confirm the landed sha on main", "body": "read main", "assignee": "dev", "parents": [0]},
+        ],
+    })
+
+    patches = _patch_list_profiles(["orchestrator", "dev"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(payload):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    assert len(outcome.child_ids) == 1, "the duplicate child must not be minted"
+    assert len(outcome.skipped_duplicates) == 1
+    skipped = outcome.skipped_duplicates[0]
+    assert skipped["duplicate_of"] == existing
+    assert skipped["title"] == "Re-run full test suite"
+    with kbc.connect() as conn:
+        sole = kb.get_task(conn, outcome.child_ids[0])
+        # Its dropped parent was never created, so nothing gates it; the root is
+        # still linked beneath it (that link is what wakes the root), and the
+        # substitution is recorded in its body.
+        assert kb.parent_ids(conn, sole.id) == []
+        assert kb.child_ids(conn, sole.id) == [tid]
+        assert existing in sole.body
+        comments = [c.body for c in kb.list_comments(conn, tid)]
+        assert any("duplicate pre-check" in c and existing in c for c in comments)
+
+
+def test_declared_supersedes_is_honoured(kanban_home):
+    """The model's own duplicate answer is enforced, not just requested."""
+    with kbc.connect() as conn:
+        existing = kb.create_task(conn, title="Measure the post-landing cron pass")
+        tid = kb.create_task(conn, title="land it", triage=True)
+
+    payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "split",
+        "tasks": [
+            {"title": "Check cron output", "body": "x", "assignee": "dev", "parents": [],
+             "supersedes": existing},
+            {"title": "Rebase onto main", "body": "y", "assignee": "dev", "parents": []},
+        ],
+    })
+
+    patches = _patch_list_profiles(["orchestrator", "dev"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(payload):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    assert len(outcome.child_ids) == 1
+    assert outcome.skipped_duplicates[0]["duplicate_of"] == existing
+    assert outcome.skipped_duplicates[0]["reason"].startswith("model declared")
+
+
+def test_all_children_duplicates_promotes_the_card_instead_of_freezing_it(kanban_home):
+    """No duplicates minted, and the card still moves out of triage with its
+    title/body untouched — the freeze in t_19e0f24f came from a root that had
+    children and could never be promoted past them."""
+    with kbc.connect() as conn:
+        kb.create_task(conn, title="Verify post-merge cron pass and passclock presence on main")
+        tid = kb.create_task(conn, title="land passclock", body="the original body", triage=True)
+
+    payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "split",
+        "tasks": [
+            {"title": "Verify post-merge cron pass", "body": "x", "assignee": "dev", "parents": []},
+        ],
+    })
+
+    patches = _patch_list_profiles(["orchestrator", "dev"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(payload):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    assert outcome.fanout is False and outcome.child_ids is None
+    assert len(outcome.skipped_duplicates) == 1
+    with kbc.connect() as conn:
+        root = kb.get_task(conn, tid)
+        # Out of triage with no children at all: nothing of its own can gate it.
+        assert root.status == "ready"
+        assert kb.child_ids(conn, tid) == []
+        assert (root.title, root.body) == ("land passclock", "the original body")
+        # …and it can reach the release gate's column without any paperwork.
+        assert kb.request_review(conn, tid, summary="approved by Andrew") is True
+        assert kb.get_task(conn, tid).status == "review"
+
+
+def test_prompt_carries_board_and_recent_activity(kanban_home):
+    """The pre-check is only possible because the model is shown the board and
+    what already happened on the card — assert both reach the prompt."""
+    with kbc.connect() as conn:
+        other = kb.create_task(conn, title="Measure the post-landing cron pass")
+        tid = kb.create_task(conn, title="land it", triage=True)
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+            (tid, "dev", "already pushed cdf52c68 and requested review", 1),
+        )
+
+    seen: dict = {}
+
+    def _capture(*_a, **_kw):
+        resp = _fake_aux_response(jsonlib.dumps({"fanout": False, "title": "t", "body": "b"}))
+        seen["user"] = (_kw.get("messages") or [{}, {}])[-1].get("content", "")
+        return resp
+
+    patches = _patch_list_profiles(["orchestrator", "dev"])
+    for p in patches:
+        p.start()
+    try:
+        with patch("agent.auxiliary_client.call_llm", side_effect=_capture):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    prompt = seen["user"]
+    assert other in prompt and "Measure the post-landing cron pass" in prompt
+    assert "already pushed cdf52c68" in prompt
+    assert "Cards already on this board" in prompt
+
+
+def test_decompose_dedupe_can_be_disabled(kanban_home):
+    """``kanban.decompose_dedupe: false`` restores mint-blindly (the escape hatch)."""
+    with kbc.connect() as conn:
+        kb.create_task(conn, title="Re-run full test suite on rebased tree")
+        tid = kb.create_task(conn, title="land it", triage=True)
+
+    payload = jsonlib.dumps({
+        "fanout": True, "rationale": "s",
+        "tasks": [{"title": "Re-run full test suite", "body": "x", "assignee": "dev", "parents": []}],
+    })
+    patches = _patch_list_profiles(["orchestrator", "dev"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(payload), patch(
+            "hermes_cli.config.load_config_readonly",
+            return_value={"kanban": {"decompose_dedupe": False}},
+        ):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    assert len(outcome.child_ids) == 1
+    assert outcome.skipped_duplicates == []

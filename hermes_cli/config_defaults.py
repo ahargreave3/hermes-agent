@@ -1884,6 +1884,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Max triage tasks decomposed per tick, bounding the aux-LLM burst from a bulk load. Excess
         # defers to the next tick.
         "auto_decompose_per_tick": 3,
+        # Before minting a child, check the board: no child may duplicate a card that is already
+        # open or was done in the last week (near-verbatim title, or the decomposer's own
+        # `supersedes` answer). False restores the old mint-blindly behaviour.
+        "decompose_dedupe": True,
         # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
         # ready on the next tick; a still-running local worker is terminated first. 0 = off.
         "dispatch_stale_timeout_seconds": 14400,

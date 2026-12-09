@@ -91,6 +91,22 @@ def test_missing_approved_is_refused(board):
     msg = _refusal(board, tid, run_id, summary=GOOD_SUMMARY,
                    metadata={"verdict": "approved"})
     assert "metadata is missing approved" in msg
+    assert "`approved` as the boolean true/false" in msg
+    _assert_untouched(board, tid, run_id)
+
+
+def test_refusal_names_the_boolean_not_the_prose_word(board):
+    """The incident shape: `verdict: approved` and the word only in the summary.
+
+    The refusal must say the boolean is required, because the reviewer's next
+    action is read off this text — three runs on 2026-12-08/09 sent the word and
+    no boolean.
+    """
+    tid, run_id = _open_review_run(board)
+    msg = _refusal(board, tid, run_id, summary=GOOD_SUMMARY,
+                   metadata={"verdict": "approved"})
+    assert "not the word in your prose" in msg
+    assert "`commit` plus the reviewed `branch`" in msg
     _assert_untouched(board, tid, run_id)
 
 
@@ -344,4 +360,68 @@ def test_cli_force_flag_cannot_stub_close_a_review_verdict(board, monkeypatch, c
     assert "this is a reviewer verdict" in text
     assert "--summary" in text  # names the fix
     _assert_untouched(board, tid, run_id)
+
+
+def test_four_case_matrix_at_the_tool_surface(board, monkeypatch):
+    """The matrix this card is measured on, through the call a worker makes.
+
+    1 verdict-only refused, 2 approved-bool without commit refused, 3 complete
+    metadata allowed, 4 an explicit force refused and stamped. Each refusal must
+    leave the card exactly where it was.
+    """
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    def complete(tid, run_id, payload):
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+        return json.loads(kt._handle_complete(dict(payload, task_id=tid)))
+
+    # 1. verdict-only: the word, no boolean.
+    tid, run_id = _open_review_run(board, branch_name="dev/t_case1")
+    out = complete(tid, run_id, {"summary": GOOD_SUMMARY,
+                                 "metadata": {"verdict": "approved"}})
+    assert out.get("error"), out
+    assert "metadata is missing approved" in out["error"]
+    _assert_untouched(board, tid, run_id)
+
+    # 2. approved boolean, but a code card with no commit/branch.
+    tid, run_id = _open_review_run(
+        board, impl_metadata={"changed_files": ["hermes_cli/kanban_db.py"]})
+    out = complete(tid, run_id, {
+        "summary": GOOD_SUMMARY,
+        "metadata": {"verdict": "approved", "approved": True}})
+    assert out.get("error"), out
+    assert "metadata is missing commit, branch" in out["error"]
+    _assert_untouched(board, tid, run_id)
+
+    # 3. complete metadata completes, and the run records every key.
+    tid, run_id = _open_review_run(
+        board, impl_metadata={"changed_files": ["hermes_cli/kanban_db.py"]})
+    payload = {"verdict": "approved", "approved": True, "commit": HEX40,
+               "branch": "dev/t_case3"}
+    out = complete(tid, run_id, {"summary": GOOD_SUMMARY, "metadata": payload})
+    assert "error" not in out, out
+    task = kb.get_task(board, tid)
+    assert task is not None and task.status == "done"
+    closing = kb.get_run(board, run_id)
+    assert closing is not None
+    run_meta = closing.metadata or {}
+    for key, value in payload.items():
+        assert run_meta[key] == value, (key, run_meta)
+
+    # 4. force does not override a verdict; the attempt is stamped on the card.
+    #    (The tool surface has no force argument — an operator force only exists
+    #    on complete_task/--force, so the case is measured there.)
+    tid, run_id = _open_review_run(board, branch_name="dev/t_case4")
+    with pytest.raises(kb.ReviewVerdictError):
+        kb.complete_task(board, tid, expected_run_id=run_id, summary=GOOD_SUMMARY,
+                         force=True, metadata={"verdict": "approved"})
+    _assert_untouched(board, tid, run_id)
+    stamped = [e for e in kb.list_events(board, tid)
+               if e.kind == "completion_blocked_stub_verdict"]
+    assert len(stamped) == 1
+    problems = (stamped[0].payload or {}).get("problems")
+    assert problems == ["metadata is missing approved, commit, branch"], problems
+
 

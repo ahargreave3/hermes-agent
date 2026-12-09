@@ -251,6 +251,7 @@ gateway:
       implementer_suffix: " → 实施人 @{implementer}"
       changes_requested: "🛑 {board_tag}看板 {task_id} — {title} 审核要求修改/阻塞：{reason}{provenance}\nCard: {card_link}"
       triage: "🛑 {head} — {title} 已转入 TRIAGE——{why}{recurrences}{reason}\nCard: {card_link}"
+      escalated: "🛑 {head} — {title}\nStays BLOCKED — {why}{recurrences}{reason}\nCard: {card_link}"
       triage_decision: "需要人工决策"
       triage_attention: "需要编排方关注"
       triage_recurrences: " （因同一原因已阻塞 {value} 次）"

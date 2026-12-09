@@ -387,6 +387,21 @@ class _KanbanDispatcher:
             logger.exception("kanban auto-decompose: decompose_task crashed on %s", tid)
             return 0
         if not outcome.ok:
+            if getattr(outcome, "restore_blocked", False):
+                # Triaged while waiting on a human (legacy route, or moved by hand).
+                # Park it back where the human looks for it — triage is the
+                # decomposer's inbox, and leaving it there is how it got lost.
+                from hermes_cli import kanban_db as _kb
+                try:
+                    with _kbc().connect() as conn:
+                        moved = _kb.restore_human_blocked(conn, tid, reason=outcome.reason)
+                except Exception:
+                    logger.exception("kanban auto-decompose: could not restore %s to blocked", tid)
+                    return 0
+                if moved:
+                    logger.info("kanban auto-decompose [%s]: %s → blocked (waiting on a human: %s)",
+                                slug, tid, outcome.reason)
+                return 0
             # Common no-op reasons (no aux client) must not spam logs every tick.
             logger.debug("kanban auto-decompose [%s]: %s skipped: %s", slug, tid, outcome.reason)
             return 0
@@ -394,6 +409,13 @@ class _KanbanDispatcher:
             logger.info("kanban auto-decompose [%s]: %s → %d children", slug, tid, len(outcome.child_ids))
         else:
             logger.info("kanban auto-decompose [%s]: %s → single task (no fanout)", slug, tid)
+        skipped = getattr(outcome, "skipped_duplicates", None) or []
+        if skipped:
+            logger.info(
+                "kanban auto-decompose [%s]: %s skipped %d duplicate candidate(s): %s",
+                slug, tid, len(skipped),
+                "; ".join(f"{s['title'][:60]} ~ {s['duplicate_of']}" for s in skipped),
+            )
         return 1
 
 

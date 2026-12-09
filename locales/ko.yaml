@@ -251,6 +251,7 @@ gateway:
       implementer_suffix: " → 구현자 @{implementer}"
       changes_requested: "🛑 {board_tag}칸반 {task_id} — {title} 리뷰에서 변경 요청/BLOCK: {reason}{provenance}\nCard: {card_link}"
       triage: "🛑 {head} — {title} TRIAGE로 이동됨 — {why}{recurrences}{reason}\nCard: {card_link}"
+      escalated: "🛑 {head} — {title}\nStays BLOCKED — {why}{recurrences}{reason}\nCard: {card_link}"
       triage_decision: "사람의 결정이 필요해요"
       triage_attention: "오케스트레이션 확인이 필요해요"
       triage_recurrences: " (같은 원인으로 {value}회 차단됨)"

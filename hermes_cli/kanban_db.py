@@ -114,6 +114,15 @@ VALID_INITIAL_STATUSES = {"running", "blocked"}
 # ``hermes_cli.kanban_block_cause`` and is imported at module top.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 
+# Block kinds whose blocker is a person or a hard wall (access, credentials, an
+# approval word) rather than a decomposition problem. The loop breaker must NOT
+# hand these to ``triage``: triage is the decomposer's inbox, and decomposing a
+# card that is waiting on a human turns one parked card into a workgraph that
+# freezes the original behind its own children (2026-12-09, t_19e0f24f: five
+# children minted, three of them redoing finished work, parent stuck in todo).
+# They stay ``blocked`` and are marked escalated for the human instead.
+HUMAN_BLOCK_KINDS = frozenset({"needs_input", "capability"})
+
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
 BLOCK_RECURRENCE_LIMIT = 2
@@ -2914,13 +2923,26 @@ REVIEW_VERDICT_PROFILE = "reviewer"
 _REVIEW_VERDICT_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _DIFF_METADATA_KEYS = ("commit", "diff_files")
 
+# Appended to every refusal so the retry does not have to guess the shape. Three
+# reviewer runs on 2026-12-08/09 read "approved" as prose in their summary and
+# sent `verdict` without the boolean, so the requirement is stated in the error
+# the worker actually reads rather than left implied by the word.
+_REVIEW_VERDICT_SHAPE_HINT = (
+    " Required metadata: `verdict` = approved or changes_requested, `approved` as "
+    "the boolean true/false (not the word in your prose, not a string like \"true\"), "
+    "and, for a card that carries code, the full 40-char lowercase `commit` plus the "
+    "reviewed `branch`."
+)
+
 
 def review_verdict_refusal_body(problems: Iterable[str]) -> str:
-    """The shared refusal text: names the offending field(s) and says the card
-    is untouched, so the worker retries with a corrected handoff."""
+    """The shared refusal text: names the offending field(s), spells out the shape
+    the retry must carry, and says the card is untouched, so the worker retries
+    with a corrected handoff."""
     return (
         f"this is a reviewer verdict but {' and '.join(problems)}. Nothing changed — "
         "post the verdict as a comment, then retry with the full handoff."
+        + _REVIEW_VERDICT_SHAPE_HINT
     )
 
 
@@ -3567,7 +3589,9 @@ def _route_block(
     returned the task to the pool), so a stored ``block_kind`` equal to the
     incoming one means blocked -> unblocked -> re-block for the same cause
     (un-typed None compares equal to a prior un-typed block). At
-    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
+    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human —
+    except for the ``HUMAN_BLOCK_KINDS``, which are already waiting on a human
+    and stay ``blocked`` so the decomposer can never pick them up.
     """
     record = {"reason": reason, "resolution": resolution, "cause": cause}
     payload = {**record, "kind": kind, "source_status": source_status}
@@ -3578,6 +3602,14 @@ def _route_block(
     payload = {**record, "kind": kind, "recurrences": recurrences, "source_status": source_status}
     if recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT
+        if kind in HUMAN_BLOCK_KINDS:
+            # The blocker is a person or a hard wall. Triaging it would hand a
+            # finished, human-owned decision to the decomposer, which fans it out
+            # and links the card under its own children — the exact freeze this
+            # guard exists to prevent. Park it where it already is and say the
+            # escalation out loud instead.
+            payload["escalated"] = True
+            return "blocked", "block_loop_detected", set_sql, (kind, recurrences), payload
         return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
     return "blocked", "blocked", set_sql, (kind, recurrences), payload
 
@@ -3772,6 +3804,78 @@ def _gate_comment(conn: sqlite3.Connection, task_id: str, body_like: str):
         "AND ltrim(body) LIKE ? ORDER BY id DESC LIMIT 1",
         (task_id, RELEASE_GATE_AUTHOR, body_like),
     ).fetchone()
+
+
+def awaiting_human_release(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """``None`` when *task_id* is ordinary work, else the reason it belongs to a human.
+
+    The decomposer asks this BEFORE spending an aux-LLM call, because a card that
+    is waiting on a person is not a decomposition candidate: fanning it out mints
+    children for work that is already done and then links the parent underneath
+    them, so the parent can never be promoted back to ``review`` (2026-12-09,
+    t_19e0f24f — five children, three redundant, the real card pushed to triage
+    where the release gate could not see it).
+
+    Two signatures, both cheap and both durable after the fact:
+
+    - ``block_kind`` in :data:`HUMAN_BLOCK_KINDS` — the worker parked it on a
+      decision (or a hard wall) rather than on missing work. Checked against the
+      stored column first, then the newest block event's payload so cards parked
+      before the typed column existed still match.
+    - the release gate signed the card off and has not released it — the gate
+      reads only ``review``, so nothing may move such a card sideways at all.
+    """
+    row = conn.execute(
+        "SELECT block_kind FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    kind = (_row_get(row, "block_kind") or "").strip().lower()
+    if not kind:
+        ev = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind IN ('blocked', 'block_loop_detected') ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        kind = str(_json_dict(_row_get(ev, "payload")).get("kind") or "").strip().lower()
+    if kind in HUMAN_BLOCK_KINDS:
+        resolution = conn.execute(
+            "SELECT block_resolution FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        asked = str(_row_get(resolution, "block_resolution") or "").strip()
+        return f"blocked on a human (kind={kind})" + (f": {asked[:200]}" if asked else "")
+    if _gate_comment(conn, task_id, _SIGNOFF_MARKER_LIKE) is not None and (
+        _gate_comment(conn, task_id, _RELEASE_MARKER_LIKE) is None
+    ):
+        return "signed off by the release gate and awaiting release"
+    return None
+
+
+def restore_human_blocked(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+) -> bool:
+    """``triage -> blocked`` for a card that reached triage while waiting on a human.
+
+    The loop breaker used to route ``needs_input``/``capability`` blocks to
+    ``triage``, which is the decomposer's inbox; :func:`decompose_task` refuses
+    those now, and this puts them back where a human looks for them. Scoped to
+    ``WHERE status = 'triage'`` so a concurrent move always wins. Returns whether
+    the row moved; the block record (``block_kind``/``reason``/``resolution``) is
+    left exactly as the worker wrote it.
+    """
+    now = int(time.time())
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'blocked' WHERE id = ? AND status = 'triage'",
+            (task_id,),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(conn, task_id, "status", {
+            "status": "blocked",
+            "restored_from": "triage",
+            "restored_at": now,
+            "reason": reason or "waiting on a human; triage is the decomposer's inbox",
+        })
+    return True
 
 
 def signed_off_completion_gate(
