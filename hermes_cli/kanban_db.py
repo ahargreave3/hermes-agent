@@ -3597,6 +3597,113 @@ def redact_review_value(value: Any) -> Any:
     return value
 
 
+_REVIEW_HANDOFF_SHA_KEYS = ("commit", "sha", "approved_sha", "reviewed_sha", "head_sha")
+_REVIEW_HANDOFF_SHA_RE = re.compile(r"\b([0-9a-f]{40})\b")
+
+
+def _review_handoff_sha(metadata: Optional[dict], summary: Optional[str] = None) -> str:
+    """The commit a review handoff names, lowercased; ``""`` when it names none."""
+    meta = metadata if isinstance(metadata, dict) else {}
+    for key in _REVIEW_HANDOFF_SHA_KEYS:
+        value = str(meta.get(key) or "").strip().lower()
+        if _REVIEW_HANDOFF_SHA_RE.fullmatch(value):
+            return value
+    for value in (summary, *meta.values()):
+        match = _REVIEW_HANDOFF_SHA_RE.search(str(value or "").lower())
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _latest_review_handoff(conn: sqlite3.Connection, task_id: str) -> tuple[str, int, int]:
+    """``(sha, event_id, created_at)`` of the newest handoff that named a commit."""
+    rows = conn.execute(
+        "SELECT id, run_id, created_at, payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'review_requested' ORDER BY id DESC LIMIT 25",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        payload = _json_dict(_row_get(row, "payload"))
+        summary = str(payload.get("summary") or "")
+        sha = ""
+        run_id = _row_get(row, "run_id")
+        if run_id is not None:
+            run = conn.execute(
+                "SELECT metadata FROM task_runs WHERE id = ?", (run_id,),
+            ).fetchone()
+            sha = _review_handoff_sha(_json_dict(_row_get(run, "metadata")), summary)
+        if not sha:
+            sha = _review_handoff_sha({}, summary)
+        if sha:
+            return sha, int(_row_get(row, "id") or 0), int(_row_get(row, "created_at") or 0)
+    return "", 0, 0
+
+
+def _gate_verdict_at(conn: sqlite3.Connection, task_id: str) -> int:
+    """When the newest trusted ``signoff:`` verdict was written (0 when none)."""
+    row = conn.execute(
+        "SELECT created_at FROM task_comments WHERE task_id = ? AND author = ? "
+        "AND ltrim(body) LIKE ? ORDER BY id DESC LIMIT 1",
+        (task_id, RELEASE_GATE_AUTHOR, _SIGNOFF_MARKER_LIKE),
+    ).fetchone()
+    return int(_row_get(row, "created_at") or 0)
+
+
+def review_handoff_loop(conn: sqlite3.Connection, task_id: str, sha: str) -> Optional[str]:
+    """Refusal text when *sha* was already handed over and nothing changed since.
+
+    A review handoff is a claim that the tree changed: something was built, fixed,
+    or explained. Handing the same commit to the same reviewer a second time is
+    not a review — it is a loop, and on 2026-12-09 it starved the release gate:
+    t_19e0f24f was handed over four times on one sha (runs 821, 822, 830, 842), a
+    signed-off card could not sit still, and the gate (which reads only ``review``)
+    never got a stable card to release. The kernel let it through three times, so
+    the guard belongs here and not in guidance.
+
+    Two exceptions stay open because both are legitimate:
+
+    - a ``changes_requested`` or ``unblocked`` event landed after that handoff —
+      the implementer was sent back and has since answered (a corrected metadata
+      handoff on an unchanged tree is how run 814 answered run 811);
+    - the gate's ``signoff:`` verdict landed *after* the last handoff, so this
+      request carries an already-signed card back into ``review`` — the column the
+      gate reads. That is the reviewer signing off mid-run and finishing; only the
+      second such handoff is refused.
+
+    ``""`` (a handoff that names no commit) is never refused: the guard must not
+    invent evidence it does not have.
+    """
+    if not sha:
+        return None
+    prior_sha, prior_id, prior_at = _latest_review_handoff(conn, task_id)
+    if prior_sha != sha:
+        return None
+    verdict_at = _gate_verdict_at(conn, task_id)
+    if verdict_at and prior_at <= verdict_at:
+        return None
+    rework = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND id > ? "
+        "AND kind IN ('changes_requested', 'unblocked') LIMIT 1",
+        (task_id, prior_id),
+    ).fetchone()
+    if rework is not None:
+        return None
+    if verdict_at:
+        return (
+            f"{task_id} already carries the release gate's signoff for {sha[:12]} and a "
+            f"review handoff for it was filed since (event {prior_id}). Nothing is left to "
+            "review: the card is waiting on Andrew's release word, and the gate reads it only "
+            "while it sits in `review`. Say that in one line and stop — do not hand it off "
+            "again, and do not complete it.")
+    return (
+        f"{task_id} was already handed to review for {sha[:12]} (handoff event {prior_id}) "
+        "and nothing has changed since — a second handoff of the same commit is a loop, not "
+        "a review. Record a verdict instead (`release.py <card> signoff --by reviewer --sha "
+        "<sha>` on a gated repo, `kanban_complete` on an ungated one) or "
+        "`kanban_request_changes` with numbered findings. A handoff is accepted again for a "
+        "new commit, or after an unblock.")
+
+
 def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
@@ -3661,6 +3768,18 @@ def request_review(
                         "malformed); pass reviewer= explicitly",
                     )
             reviewer = _canonical_assignee(reviewer)
+            # Loop guard: the same commit already handed over, with no rework and
+            # no pre-verdict exception, is a refusal — not another review cycle.
+            # Refused before the UPDATE so the card is untouched and retryable,
+            # and audited so the board shows why the handoff bounced.
+            loop_reason = review_handoff_loop(
+                conn, task_id, _review_handoff_sha(metadata, summary))
+            if loop_reason is not None and not force:
+                _append_event(
+                    conn, task_id, "review_loop_refused",
+                    {"reason": _first_line(loop_reason, 400)},
+                )
+                return _ret(False, loop_reason)
             # The actor is the run that did the work. ``assignee`` is the actor
             # only while a worker holds the card; on a never-claimed card it is
             # whoever the operator assigned -- possibly the reviewer itself,
@@ -3772,6 +3891,41 @@ def _gate_comment(conn: sqlite3.Connection, task_id: str, body_like: str):
         "AND ltrim(body) LIKE ? ORDER BY id DESC LIMIT 1",
         (task_id, RELEASE_GATE_AUTHOR, body_like),
     ).fetchone()
+
+
+def signed_off_awaiting_release(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """The gate's trusted ``signoff:`` verdict while the card still waits on a human.
+
+    ``None`` for ordinary work, else a one-line reason. This is the dispatch
+    eligibility predicate: the release gate releases only from ``review``, so a
+    card it signed off is owned by Andrew's next word, not by a desk. Claiming it
+    (``review -> running``) takes it out of the one column the gate reads, and the
+    card then thrashes — re-claimed within 60s, handed off again, re-claimed —
+    measured on t_19e0f24f on 2026-12-09 (runs 821, 822, 830, 842, all the same
+    sha). Nothing in that loop can release the work, so the dispatcher must not
+    start it.
+
+    A ``release:`` marker means the gate has already landed the work and is
+    performing its own closing transition; a ``release-gate refused:`` marker
+    means the gate declined to land it, so the card is back to ordinary work
+    (rework, not release). Neither is "waiting for a human".
+    """
+    verdict = _gate_comment(conn, task_id, _SIGNOFF_MARKER_LIKE)
+    if verdict is None:
+        return None
+    if _gate_comment(conn, task_id, _RELEASE_MARKER_LIKE) is not None:
+        return None
+    if _gate_comment(conn, task_id, _REFUSAL_MARKER_LIKE) is not None:
+        return None
+    by, sha = "", ""
+    match = _SIGNOFF_PAYLOAD_RE.match(str(_row_get(verdict, "body") or "").strip())
+    if match:
+        payload = _json_dict(match.group(1))
+        by = str(payload.get("by") or "")
+        sha = str(payload.get("sha") or "")
+    signed = "signed off" + (f" by {by}" if by else "") + (f" on {sha[:12]}" if sha else "")
+    return (f"{signed} by the release gate and awaiting the owner's release word — a "
+            "signed-off card waits on a human, not on a desk")
 
 
 def signed_off_completion_gate(
