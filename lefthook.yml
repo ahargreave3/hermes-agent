@@ -8,8 +8,15 @@ lefthook: "sh -c 'if test -f scripts/run-lefthook; then exec sh scripts/run-left
 # commit no job matches never sets up an environment. Absolute: `root:` jobs run in a subdir.
 # `env -u GIT_DIR`: git exports GIT_DIR to hooks in a linked worktree, and with it set
 # `--show-toplevel` answers the job's cwd (apps/desktop/), not the checkout.
+#
+# No double quotes in the value, for the same reason as `lefthook:` above and one step worse:
+# lefthook runs a job as `sh -c "<command>"` (on Windows `"...\sh.exe" -c "<command>"`), so a
+# `"` in the value splits that command line and the shell dies on an unbalanced quote instead
+# of the job running (`-u: -c: line 2: unexpected EOF while looking for matching )`, which
+# reads like a guard failure but is lefthook's own wrapper). The substitution is therefore
+# unquoted, so a checkout path containing whitespace is unsupported.
 templates:
-  just: sh "$(env -u GIT_DIR git rev-parse --show-toplevel)/scripts/hook-just"
+  just: sh $(env -u GIT_DIR git rev-parse --show-toplevel)/scripts/hook-just
 
 pre-commit:
   jobs:
