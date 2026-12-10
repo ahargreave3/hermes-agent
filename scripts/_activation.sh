@@ -30,6 +30,34 @@ hermes_sync() {
     ) >&2
 }
 
+# hermes_store_dir: the tool store this machine's installs share, resolved
+# without an interpreter. It is the answer pm.environments.store_root gives once
+# one is running: HERMES_RUNTIME_DIR when set, else `<data root>/tools`, with a
+# profile home (`<root>/profiles/<name>`) answered by its root and the platform
+# default root when HERMES_HOME names none. Never the caller's HOME -- a store is
+# per data root, and a profile home has none of its own.
+hermes_store_dir() {
+    local home="${HERMES_HOME:-}" native
+    if [ -n "${HERMES_RUNTIME_DIR:-}" ]; then
+        printf '%s\n' "${HERMES_RUNTIME_DIR//\\//}"
+        return 0
+    fi
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) native="${LOCALAPPDATA:-$HOME/AppData/Local}/hermes" ;;
+        *) native="$HOME/.hermes" ;;
+    esac
+    if [ -z "$home" ]; then
+        printf '%s\n' "${native//\\//}/tools"
+        return 0
+    fi
+    home="${home//\\//}"
+    while [ "${home%/}" != "$home" ] && [ "${#home}" -gt 1 ]; do home="${home%/}"; done
+    if [ "$(basename "$(dirname "$home")")" = profiles ]; then
+        home="$(dirname "$(dirname "$home")")"
+    fi
+    printf '%s\n' "$home/tools"
+}
+
 # hermes_bootstrap_python REPO: print the interpreter that can run pm before
 # any dependency is importable. It only emits the environment; it installs nothing.
 hermes_bootstrap_python() {
@@ -38,7 +66,10 @@ hermes_bootstrap_python() {
                      "$repo/venv/bin/python" "$repo/venv/Scripts/python.exe"; do
         [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
     done
-    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "${HERMES_HOME:-$HOME/.hermes}/tools"; do
+    # A PM-managed install keeps no interpreter in the tree at all (pm builds
+    # the venv under <data root>/installs/<key>), so the store is the only
+    # place a worktree, a fresh clone or a payload can be answered from.
+    for store in "$(hermes_store_dir)" "$repo/../tools"; do
         [ -n "$store" ] || continue
         for candidate in "$store"/python-*/bin/python3 "$store"/python-*/python.exe \
                          "$store"/python-*/bin/python "$store"/python-*/bin/python.exe; do
@@ -53,7 +84,12 @@ hermes_bootstrap_python() {
 hermes_compose_env() {
     local repo="$1" dialect="$2" python script
     python="$(hermes_bootstrap_python "$repo")" || {
-        echo "no bootstrap Python found; run setup-hermes.sh" >&2
+        {
+            echo "no bootstrap Python found for $repo"
+            echo "  looked in: $repo/.venv, $repo/venv, $(hermes_store_dir)/python-*"
+            echo "  a PM-managed install keeps its interpreter in that store, not in the tree, so a sync"
+            echo "  that already succeeded is not the way out: run $repo/setup-hermes.sh to install one there."
+        } >&2
         return 1
     }
     script="$(PYTHONHOME= PYTHONPATH="$repo" "$python" -m pm.environments --format "$dialect")" &&

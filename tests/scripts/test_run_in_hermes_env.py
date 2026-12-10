@@ -95,10 +95,12 @@ def _record(root: Path, *, test_environment: bool = True) -> None:
                              test_environment=test_environment)
 
 
-def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json"):
+def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json",
+            overrides: dict[str, str] | None = None):
     """Drive the runner as a caller would; the shim dir is on PATH like any tool dir."""
     env = {**os.environ, "PATH": f"{posix(root / 'shim')}{os.pathsep}{os.environ.get('PATH', '')}"}
     env.pop("__HERMES_ACTIVATED", None)
+    env.update(overrides or {})
     if sentinel is not None:
         env["__HERMES_ACTIVATED"] = sentinel.replace("{root}", posix(root))
     return subprocess.run(
@@ -172,6 +174,36 @@ def test_failed_sync_runs_nothing(checkout: Path):
     run = _run_in(checkout, "touch", posix(ran), sentinel=None)
     assert run.returncode != 0
     assert not ran.exists()
+
+
+def test_tree_without_an_in_tree_venv_composes_from_the_store(checkout: Path):
+    """pm builds a PM-managed install's venv under ``<data root>/installs/<key>``
+    and leaves none in the checkout, so a worktree (or a fresh clone) has no
+    in-tree ``.venv`` at all. The runner must compose from the store interpreter
+    instead of dying after the sync it just ran succeeded (t_746d0c19)."""
+    shutil.rmtree(checkout / ".venv")
+    data_root = checkout.parent / "hermes"
+    store_interpreter = data_root / "tools" / "python-9.9.9-test" / "bin" / "python"
+    _shim(store_interpreter)
+    run = _run_in(checkout, "true", sentinel=None,
+                  overrides={"HERMES_HOME": posix(data_root / "profiles" / "dev"),
+                             "HERMES_RUNTIME_DIR": ""})
+    assert run.returncode == 0, run.stderr
+    assert "SYNCED" in run.stderr
+    assert "no bootstrap Python" not in run.stderr
+
+
+def test_missing_interpreter_names_the_store_it_looked_in(checkout: Path):
+    """The old report was a misdiagnosis: it told the caller to run the setup that
+    had just run and succeeded. A tree with no interpreter must name the store it
+    searched, because that is where a PM-managed install's Python belongs."""
+    shutil.rmtree(checkout / ".venv")
+    data_root = checkout.parent / "hermes"
+    run = _run_in(checkout, "true", sentinel=None,
+                  overrides={"HERMES_HOME": posix(data_root), "HERMES_RUNTIME_DIR": ""})
+    assert run.returncode != 0
+    assert "no bootstrap Python found" in run.stderr
+    assert posix(data_root / "tools") in posix(run.stderr)
 
 
 def test_no_command_is_a_usage_error(checkout: Path):

@@ -8,6 +8,7 @@ test_environment_script.py; the fish port, in test_activate_fish.py.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -142,6 +143,77 @@ def test_activate_fails_cleanly_without_a_store(tmp_path: Path):
     # Without any provisioned python the source must refuse — never
     # silently no-op with a half-activated shell.
     assert "refused" in result.stdout
+
+
+def _store_interpreter(store: Path) -> Path:
+    """A `python-*` entry laid out the way pm's store holds one."""
+    interpreter = store / ("python.exe" if sys.platform.startswith("win") else "bin/python3")
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text(
+        f"#!/bin/sh\nexec '{posix(spawnable_python())}' \"$@\"\n", encoding="utf-8"
+    )
+    interpreter.chmod(0o755)
+    return interpreter
+
+
+@pytest.mark.parametrize("profile_home", [True, False], ids=["profile-home", "root-home"])
+def test_bootstrap_python_comes_from_the_data_root_store(tmp_path: Path, profile_home: bool):
+    """The wrapper answers "which Python reads the pm env" from the store, not from
+    the tree: a PM-managed install's venv lives in ``<data root>/installs/<key>``,
+    so a worktree or a fresh clone holds no interpreter at all and the pre-push
+    hook died right after a sync that had just succeeded (t_746d0c19). A profile
+    home (``<root>/profiles/<name>``) is answered by its root."""
+    root = isolated_checkout(tmp_path)
+    data_root = tmp_path / "home" / "hermes"
+    interpreter = _store_interpreter(data_root / "tools" / "python-9.9.9-test")
+    env = bash_env(tmp_path / "runtime-store")
+    env.pop("HERMES_RUNTIME_DIR")
+    env["HERMES_HOME"] = posix(data_root / "profiles" / "dev" if profile_home else data_root)
+    script = (
+        f'. "{posix(root / "scripts" / "_activation.sh")}" && '
+        f'hermes_bootstrap_python "{posix(root)}"'
+    )
+    result = subprocess.run(
+        [bash(), "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=posix(root),
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert posix(Path(result.stdout.strip())) == posix(interpreter)
+
+
+def test_bootstrap_python_never_falls_back_to_the_account_store(tmp_path: Path):
+    """HERMES_HOME names the data root, exactly as pm resolves it, so a store
+    belonging to the account's default root must not answer for another one --
+    a caller that thinks it is provisioning its own root would silently load
+    the wrong interpreter."""
+    root = isolated_checkout(tmp_path)
+    home = tmp_path / "home"
+    _store_interpreter(home / ".hermes" / "tools" / "python-9.9.9-test")
+    _store_interpreter(home / "AppData" / "Local" / "hermes" / "tools" / "python-9.9.9-test")
+    env = bash_env(tmp_path / "runtime-store")
+    env.pop("HERMES_RUNTIME_DIR")
+    env["HOME"] = posix(home)
+    env["USERPROFILE"] = str(home)
+    env["LOCALAPPDATA"] = posix(home / "AppData" / "Local")
+    env["HERMES_HOME"] = posix(tmp_path / "custom-root")
+    script = (
+        f'. "{posix(root / "scripts" / "_activation.sh")}" && '
+        f'hermes_bootstrap_python "{posix(root)}"'
+    )
+    result = subprocess.run(
+        [bash(), "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=posix(root),
+        env=env,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert result.stdout.strip() == ""
 
 
 def test_powershell_scripts_parse():
