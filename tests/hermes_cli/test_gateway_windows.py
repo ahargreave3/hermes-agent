@@ -319,8 +319,12 @@ def test_elevated_gateway_command_uses_hidden_console_python(monkeypatch):
     assert cwd
 
 
-def test_install_scheduled_task_recreates_instead_of_change(monkeypatch, tmp_path):
-    """Install must delete+create so stale minute-repeat task settings are not preserved.
+def test_install_scheduled_task_registers_in_place_without_pre_delete(monkeypatch, tmp_path):
+    """Install must register with ``/Create /F`` and never delete first.
+
+    ``/F`` replaces the whole definition, so the old delete-then-create pair bought nothing and cost
+    the estate its boot task on 2026-12-10: the delete succeeded, the create did not, and the host
+    rebooted with no gateway task at all.
 
     Host-agnostic on purpose: ``_install_scheduled_task`` only renders the task
     XML and shells out through ``_exec_schtasks`` (mocked here as the genuine
@@ -334,8 +338,8 @@ def test_install_scheduled_task_recreates_instead_of_change(monkeypatch, tmp_pat
 
     def fake_schtasks(args):
         calls.append(tuple(args))
-        if args[0] == "/Delete":
-            return (0, "SUCCESS", "")
+        if args[0] == "/Query":
+            return (0, xml_seen.get("text", ""), "")   # post-create verification shape
         if args[0] == "/Create":
             xml_path = Path(args[args.index("/XML") + 1])
             xml_seen["text"] = xml_path.read_text(encoding="utf-16")
@@ -347,10 +351,11 @@ def test_install_scheduled_task_recreates_instead_of_change(monkeypatch, tmp_pat
 
     assert ok is True
     assert "/Change" not in [arg for call in calls for arg in call]
-    assert calls[0][:4] == ("/Delete", "/F", "/TN", "Hermes_Gateway_alice")
-    assert calls[1][0] == "/Create"
-    assert "/XML" in calls[1]
-    assert "/SC" not in calls[1]
+    # No pre-delete: the registration is never absent, not even for a moment.
+    assert not [call for call in calls if call[0] == "/Delete"]
+    assert calls[0][:4] == ("/Create", "/F", "/TN", "Hermes_Gateway_alice")
+    assert "/XML" in calls[0]
+    assert "/SC" not in calls[0]
     assert "<Delay>PT30S</Delay>" in xml_seen["text"]
     assert "<StartWhenAvailable>true</StartWhenAvailable>" in xml_seen["text"]
     assert "<StopOnIdleEnd>false</StopOnIdleEnd>" in xml_seen["text"]
@@ -365,6 +370,51 @@ def test_install_scheduled_task_recreates_instead_of_change(monkeypatch, tmp_pat
     assert "//B //Nologo" in xml_seen["text"]
     assert "Hermes_Gateway_alice.vbs" in xml_seen["text"]
     assert "cmd.exe" not in xml_seen["text"]
+
+
+def test_install_scheduled_task_leaves_a_registered_task_alone_when_create_fails(monkeypatch, tmp_path):
+    """A failed ``/Create`` must not cost the host its boot entry (2026-12-10)."""
+    calls = []
+    script_path = tmp_path / "Hermes_Gateway_alice.cmd"
+
+    def fake_schtasks(args):
+        calls.append(tuple(args))
+        if args[0] == "/Query":
+            return (0, "registered", "")          # the previous registration survived
+        if args[0] == "/Create":
+            return (1, "", "ERROR: The service cannot be started")
+        raise AssertionError(f"unexpected schtasks args: {args}")
+
+    monkeypatch.setattr(gateway_windows, "_resolve_task_user", lambda: r"DOMAIN\\alice")
+    monkeypatch.setattr(gateway_windows, "_exec_schtasks", fake_schtasks)
+    ok, detail = gateway_windows._install_scheduled_task("Hermes_Gateway_alice", script_path)
+
+    assert ok is False
+    assert not [call for call in calls if call[0] == "/Delete"]
+    assert "left in place" in detail
+
+
+def test_install_scheduled_task_retries_only_when_nothing_is_registered(monkeypatch, tmp_path):
+    """A wedged registration (create refused, nothing registered) gets one delete+create retry."""
+    calls = []
+    script_path = tmp_path / "Hermes_Gateway_alice.cmd"
+
+    def fake_schtasks(args):
+        calls.append(tuple(args))
+        if args[0] == "/Query":
+            return (1, "", "ERROR: The system cannot find the file specified.")
+        if args[0] == "/Delete":
+            return (0, "SUCCESS", "")
+        if args[0] == "/Create":
+            return (1, "", "ERROR: The service cannot be started")
+        raise AssertionError(f"unexpected schtasks args: {args}")
+
+    monkeypatch.setattr(gateway_windows, "_resolve_task_user", lambda: r"DOMAIN\\alice")
+    monkeypatch.setattr(gateway_windows, "_exec_schtasks", fake_schtasks)
+    ok, _detail = gateway_windows._install_scheduled_task("Hermes_Gateway_alice", script_path)
+
+    assert ok is False
+    assert [call[0] for call in calls if call[0] in ("/Delete", "/Create")] == ["/Create", "/Delete", "/Create"]
 
 
 def test_gateway_vbs_script_is_console_less(monkeypatch):
@@ -699,7 +749,7 @@ def test_scheduled_task_drift_names_missing_hardening_leaves(monkeypatch):
     template = gateway_windows._build_scheduled_task_xml("Hermes_Gateway", launcher, r"PC\me")
     drift = gateway_windows.compare_scheduled_task_drift(_PRE_HARDENING_TASK_XML, template)
     assert drift == [
-        "missing: RestartOnFailure, LogonTrigger Delay",
+        "missing: RestartOnFailure, LogonTrigger Delay, BootTrigger Delay",
         "launcher arguments differs",
         "version 1.3 vs 1.4",
     ]
@@ -732,13 +782,16 @@ def test_scheduled_task_drift_is_silent_when_aligned_or_unqueryable(monkeypatch)
 
 
 def test_install_scheduled_task_registers_the_xml_principal_only(monkeypatch, tmp_path):
-    """#152218: ``/RU <user> /NP`` on top of ``/XML`` replaced the template's InteractiveToken +
-    LeastPrivilege principal with S4U, which an elevated install ran at High integrity in session 0.
-    The task must be created from the XML alone, and that XML must carry the user's principal."""
+    """#152218: ``/RU <user> /NP`` on top of ``/XML`` changed the principal an elevated install
+    registered (S4U, High integrity in session 0). The task must be created from the XML alone, and
+    that XML must carry the user's principal — now S4U with a BootTrigger so it runs with nobody
+    logged on."""
     creates: list[list[str]] = []
     xml_seen: dict[str, str] = {}
 
     def fake_schtasks(args):
+        if args[0] == "/Query":
+            return (0, xml_seen.get("text", ""), "")
         if args[0] == "/Create":
             creates.append(list(args))
             xml_seen["text"] = Path(args[args.index("/XML") + 1]).read_text(encoding="utf-16")
@@ -752,26 +805,38 @@ def test_install_scheduled_task_registers_the_xml_principal_only(monkeypatch, tm
     assert len(creates) == 1
     assert not {"/RU", "/RP", "/NP", "/IT", "/RL"} & set(creates[0])
     assert "<UserId>PC\\me</UserId>" in xml_seen["text"]
-    assert "<LogonType>InteractiveToken</LogonType>" in xml_seen["text"]
+    assert "<LogonType>S4U</LogonType>" in xml_seen["text"]
     assert "<RunLevel>LeastPrivilege</RunLevel>" in xml_seen["text"]
+    assert "<BootTrigger>" in xml_seen["text"]
 
 
-def test_scheduled_task_drift_flags_an_s4u_principal():
-    """An install registered before #152218 (S4U principal) is drift, so ``start()`` / ``hermes
-    update`` re-register it; an export that omits LogonType is not."""
+def test_scheduled_task_drift_flags_a_logon_only_interactive_token_principal():
+    """An install whose principal is InteractiveToken, or whose triggers lack a BootTrigger, is
+    drift — that shape never starts the gateway after an unattended reboot (2026-12-10)."""
     launcher = Path(r"C:\Users\me\.hermes\gateway-service\Hermes_Gateway.vbs")
     template = gateway_windows._build_scheduled_task_xml("Hermes_Gateway", launcher, r"PC\me")
-    s4u = template.replace("<LogonType>InteractiveToken</LogonType>", "<LogonType>S4U</LogonType>")
-    assert s4u != template
-    assert gateway_windows.compare_scheduled_task_drift(s4u, template) == ["LogonType S4U"]
-    no_logon = template.replace("<LogonType>InteractiveToken</LogonType>", "")
+    interactive = template.replace("<LogonType>S4U</LogonType>", "<LogonType>InteractiveToken</LogonType>")
+    assert interactive != template
+    assert gateway_windows.compare_scheduled_task_drift(interactive, template) == ["LogonType InteractiveToken"]
+    logon_only = template.replace(
+        """    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT30S</Delay>
+    </BootTrigger>
+""",
+        "",
+    )
+    assert logon_only != template
+    assert gateway_windows.compare_scheduled_task_drift(logon_only, template) == ["missing: BootTrigger Delay"]
+    no_logon = template.replace("<LogonType>S4U</LogonType>", "")
     assert gateway_windows.compare_scheduled_task_drift(no_logon, template) == []
 
 
 def test_reconcile_scheduled_task_reregisters_only_on_drift(monkeypatch, tmp_path):
     """The Windows sibling of ``refresh_systemd_unit_if_needed`` (#113670): a pre-hardening
-    registration is deleted and re-created from the current template (so ``RestartOnFailure`` and the
-    logon ``Delay`` reach existing installs), while an aligned one is left alone."""
+    registration is re-created in place from the current template (so ``RestartOnFailure``, the logon
+    ``Delay``, ``S4U`` and the ``BootTrigger`` reach existing installs), while an aligned one is left
+    alone. Never a pre-delete — the task must not be unregistered even momentarily."""
     script_path = tmp_path / "gateway.cmd"
     launcher = script_path.with_suffix(".vbs")
     template = gateway_windows._build_scheduled_task_xml("Hermes_Gateway", launcher, r"PC\me")
@@ -793,8 +858,9 @@ def test_reconcile_scheduled_task_reregisters_only_on_drift(monkeypatch, tmp_pat
     monkeypatch.setattr("builtins.print", lambda *a, **k: None)
 
     assert gateway_windows.reconcile_scheduled_task("Hermes_Gateway") is True
-    assert [c[0] for c in calls if c[0] in ("/Delete", "/Create")] == ["/Delete", "/Create"]
+    assert [c[0] for c in calls if c[0] in ("/Delete", "/Create")] == ["/Create"]
     assert "<RestartOnFailure>" in registered["xml"]
+    assert "<BootTrigger>" in registered["xml"]
     assert gateway_windows.compare_scheduled_task_drift(registered["xml"], template) == []
 
     calls.clear()

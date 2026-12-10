@@ -65,6 +65,9 @@ _LAST_SPAWN_BREAKAWAY_FALLBACK: dict = {"fallback": False}
 _TASK_NAME_DEFAULT = "Hermes_Gateway"
 _TASK_DESCRIPTION = "Hermes Agent Gateway - Messaging Platform Integration"
 _TASK_LOGON_DELAY = "PT30S"
+# Boot is the trigger that matters: the gateway must come up with nobody logged in. A logon-only
+# task leaves Slack/cron/kanban dispatch dead after an unattended reboot (2026-12-10, 31 min blind).
+_TASK_BOOT_DELAY = "PT30S"
 _TASK_RESTART_INTERVAL = "PT1M"
 _TASK_RESTART_COUNT = 999
 
@@ -583,6 +586,11 @@ def _build_scheduled_task_xml(task_name: str, launcher_path: Path, user: str | N
     """Task Scheduler XML with safe long-running defaults. ``launcher_path`` is the console-less
     ``.vbs`` run via ``wscript.exe`` (see ``_build_gateway_vbs_script`` for why not cmd.exe).
 
+    The principal is S4U and the trigger set carries a BootTrigger: S4U runs with nobody logged on
+    (InteractiveToken does not), and a logon-only trigger never fires after an unattended reboot.
+    Both were the degradation that left the estate blind for 31 min on 2026-12-10; do not relax
+    either back to InteractiveToken / logon-only.
+
     See #45599.
     """
     user_principal = f"\n      <UserId>{escape(user)}</UserId>" if user else ""
@@ -592,6 +600,10 @@ def _build_scheduled_task_xml(task_name: str, launcher_path: Path, user: str | N
     <Description>{escape(_TASK_DESCRIPTION)}</Description>
   </RegistrationInfo>
   <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>{_TASK_BOOT_DELAY}</Delay>
+    </BootTrigger>
     <LogonTrigger>
       <Enabled>true</Enabled>
       <Delay>{_TASK_LOGON_DELAY}</Delay>
@@ -599,7 +611,7 @@ def _build_scheduled_task_xml(task_name: str, launcher_path: Path, user: str | N
   </Triggers>
   <Principals>
     <Principal id="Author">{user_principal}
-      <LogonType>InteractiveToken</LogonType>
+      <LogonType>S4U</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
   </Principals>
@@ -636,16 +648,54 @@ def _build_scheduled_task_xml(task_name: str, launcher_path: Path, user: str | N
 """
 
 
+def _create_scheduled_task(task_name: str, xml_path: Path) -> tuple[bool, str]:
+    """``schtasks /Create /F /XML`` — the only registration primitive. ``/F`` replaces an existing
+    task's whole definition, so stale repeat/restart settings cannot survive (the reason this used to
+    be delete+create). Returns (success, detail)."""
+    code, out, err = _exec_schtasks(["/Create", "/F", "/TN", task_name, "/XML", str(xml_path)])
+    if code == 0:
+        return (True, f"Created Scheduled Task {task_name!r}")
+    return (False, f"schtasks /Create failed (code {code}): {(err or out or '').strip()}")
+
+
+def registration_shape_faults(task_name: str) -> list[str]:
+    """Reasons a registered task is NOT boot-safe: not S4U, or no BootTrigger. Empty when the task is
+    absent, unqueryable, or correct (fail open — a localized ``schtasks`` refusal is not evidence)."""
+    registered = _query_scheduled_task_xml(task_name)
+    if registered is None:
+        return []
+    leaves = _task_xml_leaf_values(registered) or {}
+    faults: list[str] = []
+    logon = leaves.get(_TASK_LOGON_TYPE_LEAF)
+    if logon and logon.upper() != "S4U":
+        faults.append(f"LogonType {logon}")
+    if not any(key.startswith("Task/Triggers/BootTrigger") for key in leaves):
+        faults.append("no BootTrigger")
+    return faults
+
+
+def _verify_registered_task(task_name: str, detail: str) -> tuple[bool, str]:
+    """After a create, prove the task is registered AND boot-safe. A task that exists but is
+    InteractiveToken/logon-only is the degradation this estate already paid for (2026-12-10), so it
+    counts as a failed install, not a success with a warning."""
+    if not task_registered(task_name):
+        return (False, f"{detail}, but {task_name!r} is not registered afterwards")
+    faults = registration_shape_faults(task_name)
+    if faults:
+        return (False, f"{detail}, but the registered task is not boot-safe ({'; '.join(faults)})")
+    return (True, detail)
+
+
 def _install_scheduled_task(task_name: str, script_path: Path) -> tuple[bool, str]:
-    """Create or replace the Scheduled Task. Returns (success, detail). Always delete+create, never
-    ``/Change``: it preserves stale repeat/restart settings that relaunch the gateway every minute."""
-    delete_code, delete_out, delete_err = _exec_schtasks(["/Delete", "/F", "/TN", task_name])
-    delete_detail = (delete_err or delete_out or "").strip()
-    if "cannot find" in delete_detail.lower():
-        delete_detail = ""
-    if delete_code != 0 and delete_detail and _is_access_denied(delete_detail):
-        return (False, f"schtasks /Delete failed (code {delete_code}): {delete_detail}")
-    # Other /Delete failures are non-fatal: /Create /F may still replace it; keep the detail.
+    """Create or replace the Scheduled Task. Returns (success, detail).
+
+    Register with ``/Create /F`` FIRST. The old delete-then-create pair is what deleted
+    ``\\Hermes_Gateway`` at 09:08:29 on 2026-12-10 — the delete succeeded, the create that followed
+    did not, and the host then booted with no gateway task at all (31 min of no Slack, no cron, no
+    kanban dispatch). A registration step must never leave the estate with no boot task, so: never
+    pre-delete, verify the shape after registering, retry a failed create once from scratch, and
+    report failure loudly rather than returning a half-done install.
+    """
     user = _resolve_task_user()
     launcher_path = script_path.with_suffix(".vbs")   # the task launches the console-less .vbs
     xml_path = launcher_path.with_suffix(".task.xml")
@@ -654,18 +704,23 @@ def _install_scheduled_task(task_name: str, script_path: Path) -> tuple[bool, st
     # The XML alone carries the principal: adding /RU /NP on top of /XML makes schtasks register an
     # S4U logon that an elevated install runs at High integrity in session 0 (#152218).
     try:
-        code, out, err = _exec_schtasks(["/Create", "/F", "/TN", task_name, "/XML", str(xml_path)])
-        if code == 0:
-            return (True, f"Created Scheduled Task {task_name!r}")
-        last_code, last_err = code, (err or out or "")
+        ok, detail = _create_scheduled_task(task_name, xml_path)
+        if not ok and not task_registered(task_name):
+            # A wedged registration can refuse /Create even with /F. Clearing it is the last resort,
+            # and only when nothing is registered — never while a working task is still in place.
+            _exec_schtasks(["/Delete", "/F", "/TN", task_name])
+            ok, detail = _create_scheduled_task(task_name, xml_path)
+        if ok:
+            return _verify_registered_task(task_name, detail)
+        if task_registered(task_name):
+            # The previous registration survived: say so, because nothing is lost.
+            detail = f"{detail} (existing {task_name!r} registration left in place)"
+        return (False, detail)
     finally:
         try:
             xml_path.unlink(missing_ok=True)
         except OSError:
             pass
-    if delete_detail:
-        last_err = f"{last_err.strip()} (delete detail: {delete_detail})"
-    return (False, f"schtasks /Create failed (code {last_code}): {last_err.strip()}")
 
 
 def _install_startup_entry(script_path: Path) -> Path:
@@ -1458,9 +1513,15 @@ def uninstall() -> bool:
 
 # ── Status / start / stop / restart
 
-def is_task_registered() -> bool:
-    code, _out, _err = _exec_schtasks(["/Query", "/TN", get_task_name()])
+def task_registered(task_name: str) -> bool:
+    """Is this exact task name registered? ``is_task_registered`` is always the CURRENT profile's, so
+    a caller that was handed another name (a repair, a probe, a sibling profile) needs this one."""
+    code, _out, _err = _exec_schtasks(["/Query", "/TN", task_name])
     return code == 0
+
+
+def is_task_registered() -> bool:
+    return task_registered(get_task_name())
 
 
 def is_startup_entry_installed() -> bool:
@@ -1503,8 +1564,13 @@ def registered_task_launchers() -> list[str]:
 def _task_xml_leaf_values(xml: str) -> dict[str, str] | None:
     """Namespace-agnostic ``Task/Settings/...`` leaf-path → text map, or ``None`` for invalid XML.
     The root ``version`` attribute is exposed as ``Task@version``."""
-    from defusedxml import ElementTree as SafeET  # call-time: an old process's env may predate the dependency
-    from defusedxml.common import DefusedXmlException
+    try:
+        from defusedxml import ElementTree as SafeET  # call-time: an old process's env may predate the dependency
+        from defusedxml.common import DefusedXmlException
+    except ImportError:
+        # A registration check must not die because an interpreter lacks the optional parser: the
+        # export came from local schtasks, so the stdlib parser is an acceptable fallback here.
+        SafeET, DefusedXmlException = ElementTree, ElementTree.ParseError  # type: ignore[assignment]
 
     try:
         root = SafeET.fromstring(xml)
@@ -1530,6 +1596,9 @@ def _task_xml_leaf_values(xml: str) -> dict[str, str] | None:
 _TASK_DRIFT_LEAVES = {
     "Task/Settings/RestartOnFailure/Interval": "RestartOnFailure",
     "Task/Triggers/LogonTrigger/Delay": "LogonTrigger Delay",
+    # A task without a BootTrigger never fires after an unattended reboot. Treat that as drift so
+    # `gateway start` / `hermes update` upgrades a logon-only registration instead of leaving it.
+    "Task/Triggers/BootTrigger/Delay": "BootTrigger Delay",
     "Task/Actions/Exec/Arguments": "launcher arguments",
 }
 # Compared only when the export carries it, so an export that omits the element cannot loop the
@@ -1581,8 +1650,9 @@ def _print_scheduled_task_drift(task_name: str) -> None:
 def reconcile_scheduled_task(task_name: str) -> bool:
     """Re-register the task from the current template when it drifts (#113670) — the Windows sibling
     of ``gateway.py::refresh_systemd_unit_if_needed``. Template hardening (``RestartOnFailure``, logon
-    ``Delay``) otherwise only ever reaches fresh installs. False when aligned/unqueryable or when
-    ``schtasks`` refused (typically Access Denied — the elevating ``hermes gateway install`` is the fallback)."""
+    ``Delay``, ``S4U`` + ``BootTrigger``) otherwise only ever reaches fresh installs. False when
+    aligned/unqueryable or when ``schtasks`` refused (typically Access Denied — the elevating ``hermes
+    gateway install`` is the fallback)."""
     drift = scheduled_task_drift(task_name)
     if not drift:
         return False
@@ -1594,9 +1664,16 @@ def reconcile_scheduled_task(task_name: str) -> bool:
         return False
     ok, detail = _install_scheduled_task(task_name, script)
     print(f"{'✓' if ok else '⚠'} {detail}")
-    if not ok:
-        print("  Repair manually: hermes gateway install")
-    return ok
+    if ok:
+        return True
+    if not task_registered(task_name):
+        # Never leave the estate with no boot task. The repair must announce that loudly, because a
+        # silent unregistered state is exactly what stayed hidden until the next reboot (2026-12-10).
+        print(f"✗ \\{task_name} is NOT registered — the gateway has no boot entry until this is fixed.")
+        print(f"  Recover now: schtasks /Create /F /TN {task_name} /XML "
+              f"{_hermes_home()}\\gateway-service\\{task_name}.boot.xml")
+    print("  Repair manually: hermes gateway install")
+    return False
 
 
 def is_installed() -> bool:
@@ -1816,6 +1893,10 @@ def start() -> None:
         print("ℹ Login auto-start not installed; add it later with: hermes gateway install")
     elif is_task_registered():
         reconcile_scheduled_task(get_task_name())   # like systemd's regenerate-on-stale before a start
+        if not is_task_registered() and not is_startup_entry_installed():
+            # A repair that lost the task must be visible at start time, not at the next reboot.
+            print("✗ Gateway has no Windows boot entry: after a reboot nothing will start it.")
+            print("  Fix now: hermes gateway install")
 
     # Manual starts use the same console-less direct spawn as restart() and install --start-now;
     # Scheduled Task / Startup entries are only login persistence.
