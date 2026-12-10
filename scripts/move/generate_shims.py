@@ -202,13 +202,29 @@ def hand_written_problems() -> list[str]:
     return problems
 
 
+def _differs(path: Path, data: bytes) -> bool:
+    """True when the file is missing, or its content differs from what this script writes.
+
+    The comparison ignores the checkout's line endings. ``.gitattributes`` is a ``text`` file, so
+    git may hand back the platform's ending (CRLF on Windows) while this script always writes LF;
+    git normalizes both to LF at check-in, so the committed content is identical either way. A
+    byte-for-byte comparison made the ``shims`` guard fail on every Windows checkout with
+    "differs from what scripts/move/generate_shims.py writes", and a ``--fix`` run then rewrote
+    the file to the other ending. Content drift — anything but ending-only — is still caught.
+    """
+    if not path.is_file():
+        return True
+    on_disk = path.read_bytes()
+    return on_disk != data and on_disk.replace(b"\r\n", b"\n") != data
+
+
 def run_check() -> tuple[int, str]:
     files = generated()
     stale = strays(files)
     missing = missing_startup_files(files)
     hand = hand_written_problems()
     files[ATTRIBUTES] = attributes([p for p in files if p != ATTRIBUTES])
-    changed = [rel for rel, data in files.items() if not (ROOT / rel).is_file() or (ROOT / rel).read_bytes() != data]
+    changed = [rel for rel, data in files.items() if _differs(ROOT / rel, data)]
     out: list[str] = []
     for rel in missing:
         out.append(
@@ -237,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     missing = missing_startup_files(files)
     hand = hand_written_problems()
     files[ATTRIBUTES] = attributes([p for p in files if p != ATTRIBUTES])
-    changed = [rel for rel, data in files.items() if not (ROOT / rel).is_file() or (ROOT / rel).read_bytes() != data]
+    changed = [rel for rel, data in files.items() if _differs(ROOT / rel, data)]
     for rel in missing:
         print(f"{rel}: listed in [tool.hermes] update-startup-files but not in the tree, so updaters refuse "
               f"the update; fix the list or add the old path to hermes_agent/compat/required_names.py")
