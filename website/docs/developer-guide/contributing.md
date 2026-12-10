@@ -206,6 +206,27 @@ Recipes that run Python go through `scripts/run-in-hermes-env`, so they work in
 a shell that was never activated. A new developer command is a script under
 `scripts/` plus a recipe that calls it; the recipe holds no logic.
 
+#### The base `scripts/check` judges against {#check-base}
+
+With no `--base`, `scripts/check` (and the pre-push hook, which calls it) judges
+the change between the merge-base with the branch this clone lands on and the
+tree being checked, and its summary line names that base:
+`code health: 3 files vs fork/main (3745243343b2): 0 blocking`.
+
+The branch is `origin/main` unless the clone says otherwise. If your work lands
+on a fork, set the landing base once per clone:
+
+```bash
+git config hermes.landingBase fork/main
+```
+
+Worktrees share the key through the repository's `.git` directory, so one
+setting covers them all. A key naming a ref the clone does not have is ignored
+and the default chain (`origin/main`, then `main`) runs unchanged. CI always
+passes `--base` explicitly, so a local default never changes the lint lane, and
+a base that resolves to the tip is refused rather than reporting a green run
+that judged nothing — pass the branch you started from instead.
+
 `vitest run` on a workstation takes worker slots from one pool per machine and
 user: one slot per hardware thread, one worker per slot, locked with `flock` in
 `/run/user/<uid>/hermes-worker-slots` (or a per-host directory under

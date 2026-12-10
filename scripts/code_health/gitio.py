@@ -49,13 +49,71 @@ def commit_or_none(repo: Path, rev: str) -> str | None:
     return out.strip() or None
 
 
-def default_base(repo: Path, tip: str = "HEAD") -> str:
-    """Merge-base of ``tip`` with origin/main (local runs); CI passes ``--base`` explicitly."""
-    for ref in ("origin/main", "main"):
-        out = git(repo, "merge-base", tip, ref, check=False).strip()
-        if out:
-            return out
-    raise RuntimeError("no merge-base with origin/main or main; pass --base")
+LANDING_BASE_KEY = "hermes.landingBase"
+FALLBACK_BASES = ("origin/main", "main")
+
+
+@dataclass(frozen=True)
+class Base:
+    """The revision a run judges against: its sha, and the ref that sha was the merge-base of.
+
+    ``ref`` is None when the caller named the revision itself (``--base``), the one case where the
+    resolver has no name to report.
+    """
+
+    ref: str | None
+    sha: str
+
+
+def landing_base_ref(repo: Path) -> str | None:
+    """``hermes.landingBase``: the branch this clone lands on; unset in a stock clone."""
+    return git(repo, "config", "--get", LANDING_BASE_KEY, check=False).strip() or None
+
+
+def base_candidates(repo: Path) -> list[str]:
+    """Refs a local run may judge against, in order: the landing base, then origin/main, main."""
+    key = landing_base_ref(repo)
+    return [key, *FALLBACK_BASES] if key else list(FALLBACK_BASES)
+
+
+def resolve_default_base(repo: Path, tip: str = "HEAD", *, at_tip: bool = True) -> Base | None:
+    """The base ``tip`` is judged against when no ``--base`` was passed; None when none applies.
+
+    The landing base is a git config key, not a hardcoded remote, because the branch a clone lands
+    on is a local fact: here ``origin`` is a read-only upstream mirror and the estate lands on
+    ``fork/main``, so judging against origin/main's merge-base holds estate code to upstream's caps.
+    A key naming a ref this clone does not have is ignored, so a fresh clone with a stale key
+    behaves exactly as before. The caller always gets a merge-base, never the ref's own tip.
+
+    ``at_tip=False`` skips a candidate whose merge-base *is* ``tip`` (judging it would report no
+    change at all) so the caller falls through to a base that judges something.
+    """
+    for ref in base_candidates(repo):
+        if commit_or_none(repo, ref) is None:
+            continue
+        merge = git(repo, "merge-base", tip, ref, check=False).strip()
+        if merge and (at_tip or merge != resolve_rev(repo, tip)):
+            return Base(ref, merge)
+    return None
+
+
+def default_base(repo: Path, tip: str = "HEAD", *, at_tip: bool = True) -> str:
+    """The default base's sha (see ``resolve_default_base``); CI passes ``--base`` explicitly."""
+    base = resolve_default_base(repo, tip, at_tip=at_tip)
+    if base is None:
+        raise RuntimeError(f"no merge-base with {' or '.join(base_candidates(repo))}; pass --base")
+    return base.sha
+
+
+def describe_base(repo: Path, sha: str, tip: str = "HEAD") -> Base:
+    """``sha`` labelled with the ref it is the merge-base of, or bare when the caller named it."""
+    default = resolve_default_base(repo, tip)
+    return default if default is not None and default.sha == sha else Base(None, sha)
+
+
+def base_label(base: Base) -> str:
+    """``fork/main (3745243343b2)``: what a run judged, for its summary line."""
+    return f"{base.ref} ({base.sha[:12]})" if base.ref else base.sha[:12]
 
 
 @dataclass(frozen=True)

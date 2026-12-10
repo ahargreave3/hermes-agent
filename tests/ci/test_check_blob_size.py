@@ -203,3 +203,19 @@ def test_bad_revision_is_a_usage_error_not_a_pass(repo):
     proc = subprocess.run([sys.executable, str(SCRIPT), "--base", "no-such-rev", "--head", "HEAD"], cwd=repo,
                           env=_env(), capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert proc.returncode == 2 and "check_blob_size:" in proc.stderr
+
+
+def test_default_base_is_the_shared_landing_base(repo):
+    """This check and `scripts/check --only health` must never disagree about what the base is."""
+    upstream = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", upstream)
+    landed = _commit(repo, {"docs/notes.md": b"notes\n"}, "landed")
+    _git(repo, "update-ref", "refs/remotes/fork/main", landed)
+    tip = _commit(repo, {"docs/more.md": b"more\n"}, "tip")
+
+    assert cbs.default_base(repo, "HEAD") == upstream  # no key: today's behaviour
+    _git(repo, "config", "hermes.landingBase", "fork/main")
+    assert cbs.default_base(repo, "HEAD") == landed
+    assert cbs.default_base(repo, tip) == landed  # an explicit --head uses that commit as the tip
+    _git(repo, "config", "hermes.landingBase", "fork/never-fetched")
+    assert cbs.default_base(repo, "HEAD") == upstream  # a stale key falls back
