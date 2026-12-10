@@ -71,6 +71,21 @@ def test_written_tree_passes_check_and_is_marked_generated(repo):
     assert "MARKER the release greps for" in (repo / "oldpkg/tool.py").read_text()
 
 
+@pytest.mark.allow_real_home_io  # a Windows checkout may sit inside the real hermes home; the
+# home-I/O guard also trips on the subprocess-accounting probe of the fixture's own `git init`.
+def test_check_ignores_the_checkouts_line_endings(repo):
+    """Git checks a `text` file out with the platform's ending — CRLF on Windows — while this
+    script writes LF. Comparing raw bytes made the `shims` guard fail on every Windows checkout
+    with "differs from what scripts/move/generate_shims.py writes".
+    """
+    attributes = repo / ".gitattributes"
+    attributes.write_bytes(attributes.read_bytes().replace(b"\n", b"\r\n"))
+
+    assert _generate(repo, "--check").returncode == 0
+    assert _generate(repo).returncode == 0
+    assert b"\r\n" in attributes.read_bytes()  # a clean tree stays as the checkout wrote it
+
+
 def test_old_updater_package_reaches_the_moved_module_through_the_shim(repo):
     # An updater imported the old package before the swap: Python finds oldpkg/tool.py on its
     # __path__ and never asks a finder, since none is installed in that process yet.
