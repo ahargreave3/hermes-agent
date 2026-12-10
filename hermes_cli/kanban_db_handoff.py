@@ -22,8 +22,6 @@ import subprocess
 from pathlib import Path
 from typing import Iterable, Optional
 
-from hermes_cli import kanban_db as _kb
-
 
 
 
@@ -390,3 +388,8 @@ def commit_readable_handoff_gate(
             {"sha": sha, "branch": branch or None, "problems": problems},
         )
     raise UnreadableCommitError(task_id, sha=sha, branch=branch, problems=problems)
+
+
+# Late-bound origin namespace (see module docstring); imported LAST so this
+# module is fully populated before ``kanban_db`` imports from it.
+from hermes_cli import kanban_db as _kb
