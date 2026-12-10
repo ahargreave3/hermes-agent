@@ -25,7 +25,7 @@ def kanban_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     # Keep the root-home config fallback off the real machine config, or the
     # tests would read the operator's live escalation routes.
-    monkeypatch.setattr(esc, "_inherited_config_paths", lambda: [])
+    monkeypatch.setattr(esc, "_inherited_config_paths", list)
     kb.init_db()
     return home
 
@@ -104,7 +104,7 @@ def test_escalation_notifies_and_parks_the_card(running_task, delivered):
 
 def test_missing_channel_is_undeliverable_and_blocks_close(running_task, monkeypatch):
     conn, tid, run_id = running_task
-    monkeypatch.setattr(esc, "escalation_channels", lambda: {})
+    monkeypatch.setattr(esc, "escalation_channels", dict)
     monkeypatch.setattr(esc, "default_target", lambda routes=None: "andrew")
 
     with pytest.raises(esc.EscalationUndeliverableError) as excinfo:
@@ -160,7 +160,7 @@ def test_repeating_the_same_escalation_does_not_repost(running_task, delivered):
 
 def test_unknown_target_without_a_default_is_a_request_error(running_task, monkeypatch):
     conn, tid, run_id = running_task
-    monkeypatch.setattr(esc, "escalation_channels", lambda: {})
+    monkeypatch.setattr(esc, "escalation_channels", dict)
     monkeypatch.setattr(esc, "default_target", lambda routes=None: "")
     with pytest.raises(esc.EscalationError):
         esc.escalate_task(conn, tid, question="Approve?", expected_run_id=run_id)

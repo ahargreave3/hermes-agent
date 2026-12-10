@@ -93,7 +93,7 @@ def kanban_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(esc, "_inherited_config_paths", lambda: [])
+    monkeypatch.setattr(esc, "_inherited_config_paths", list)
     kb.init_db()
     return home
 
@@ -134,7 +134,7 @@ def slack_plugin(kanban_home, monkeypatch):
 
     # Only the network call is fake: a token, no real .env, no real Slack.
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test-token")
-    monkeypatch.setattr(notify, "_env_files", lambda: [])
+    monkeypatch.setattr(notify, "_env_files", list)
     posts: list[tuple[str, str]] = []
 
     def poster(token: str, channel: str, text: str, timeout: float = 5.0) -> dict:
@@ -182,7 +182,7 @@ def _events(conn, task_id: str, kind: str) -> list[dict]:
 def test_escalation_notifies_human_and_requester_via_real_plugin(
     running_task, slack_plugin, routes,
 ):
-    notify, posts = slack_plugin
+    _notify, posts = slack_plugin
     conn, tid, run_id = running_task
     routes({"andrew": "C_ANDREW", "corvix": "C_CORVIX", "dev": "C_DEV"})
 
@@ -238,7 +238,7 @@ def test_requester_notice_is_not_double_posted_to_the_same_channel(
     running_task, slack_plugin, routes,
 ):
     """andrew and dev both route to #dev: one message, not two."""
-    notify, posts = slack_plugin
+    _notify, posts = slack_plugin
     conn, tid, run_id = running_task
     routes({"andrew": "C_DEV", "dev": "C_DEV", "corvix": "C_DEV"})
 
@@ -260,7 +260,7 @@ def test_requester_notice_is_not_double_posted_to_the_same_channel(
 def test_missing_channel_keeps_the_card_open_and_surfaces_the_error(
     running_task, slack_plugin, routes,
 ):
-    notify, posts = slack_plugin
+    _notify, posts = slack_plugin
     conn, tid, run_id = running_task
     routes({})
 

@@ -1636,7 +1636,7 @@ def _managed_worker_log_tail(assignee: Optional[str], *, tail_bytes: int = 4000)
 
 def _block_record(
     conn: sqlite3.Connection, task_id: str, *, error: str, board: Optional[str] = None,
-) -> "tuple[str, str, str]":
+) -> tuple[str, str, str]:
     """``(cause, reason, resolution)`` for a card the breaker is about to park.
 
     The board used to persist only ``last_failure_error``: the dominant message was
@@ -1657,7 +1657,7 @@ def _block_record(
         error_text=error, log_tail=log_tail, assignee=assignee, task_id=task_id,
     )
     if diagnosis.cause == kbc.CAUSE_UNKNOWN and re.search(
-        r"managed worker lost|managed_worker_failed", error or "", re.I
+        r"managed worker lost|managed_worker_failed", error or "", re.IGNORECASE
     ):
         profile_tail = _managed_worker_log_tail(assignee)
         if profile_tail:

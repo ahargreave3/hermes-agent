@@ -94,7 +94,7 @@ class TestBundledFallback:
     def test_a_card_listed_skill_never_reaches_the_install_tree(self, tmp_path):
         """Only the armed lane names fall back; an unarmed identifier records nothing at all."""
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            prompt, loaded, missing = build_preloaded_skills_prompt(
+            _prompt, loaded, missing = build_preloaded_skills_prompt(
                 ["card-listed-absent-skill"], bundled_fallback=review_lane_fallbacks())
 
         assert (loaded, missing) == ([], ["card-listed-absent-skill"])
@@ -132,7 +132,7 @@ class TestFallbackFailureIsNotSwallowed:
             return real_view(name, *args, **kwargs)
 
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path), patch.object(skills_tool, "skill_view", _view):
-            prompt, loaded, missing = build_preloaded_skills_prompt(
+            _prompt, loaded, missing = build_preloaded_skills_prompt(
                 [REVIEW_SKILL], bundled_fallback=review_lane_fallbacks())
 
         assert (loaded, missing) == ([], [REVIEW_SKILL])
@@ -150,7 +150,7 @@ class TestFallbackFailureIsNotSwallowed:
 
     def test_operator_disabled_review_skill_never_falls_back(self, tmp_path, monkeypatch):
         """An explicit disable outranks the bundled copy — disabled must stay unloadable."""
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
 
         monkeypatch.setattr(skill_utils, "get_disabled_skill_names", lambda platform=None: {REVIEW_SKILL})
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):

@@ -62,11 +62,11 @@ NO_RESOLUTION = "no resolution recorded"
 
 # The legacy escalation block reason ("escalated to <target>: <question>"), which
 # buried the ask behind the routing note. Rendering pulls the question forward.
-_ESCALATION_RE = re.compile(r"^escalated to (?P<target>[A-Za-z0-9_.-]+):\s*(?P<question>.+)$", re.S)
+_ESCALATION_RE = re.compile(r"^escalated to (?P<target>[A-Za-z0-9_.-]+):\s*(?P<question>.+)$", re.DOTALL)
 
 # ``skill 'sdlc-review' not loadable on profile 'reviewer'`` — the crash names its
 # own cause; quote the skill so the operator does not open the profile log.
-_SKILL_NAME_RE = re.compile(r"skill ['\"]([^'\"]+)['\"] not loadable", re.I)
+_SKILL_NAME_RE = re.compile(r"skill ['\"]([^'\"]+)['\"] not loadable", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -131,7 +131,7 @@ _FAILURE_RULES: tuple[_FailureRule, ...] = (
         # text is noise. It outranks every worker-side cause.
         CAUSE_INFRA_RESTART,
         re.compile(r"owner admission settled interrupted|host gateway (?:generation )?ended"
-                   r"|cause=infra_restart", re.I),
+                   r"|cause=infra_restart", re.IGNORECASE),
         "the host gateway was restarted while this attempt was running, so the turn was cut "
         "short and the card was charged nothing: {detail}",
         INFRA_RESTART_RESOLUTION,
@@ -141,7 +141,7 @@ _FAILURE_RULES: tuple[_FailureRule, ...] = (
         # follows a `` Worker's last output: `` separator on the same line, so a worker that
         # merely PRINTED this sentence is not classified as one.
         CAUSE_PROTOCOL_VIOLATION,
-        re.compile(r"^\s*worker exited cleanly \(rc=0\) without kanban_complete", re.M),
+        re.compile(r"^\s*worker exited cleanly \(rc=0\) without kanban_complete", re.MULTILINE),
         "the worker ended its turn without filing a terminal kanban call, so the card was "
         "left open: {detail}",
         "read the run's last output in the card's comment thread, verify the work it "
@@ -151,7 +151,7 @@ _FAILURE_RULES: tuple[_FailureRule, ...] = (
         CAUSE_SKILL_UNAVAILABLE,
         re.compile(r"kanban_?skills?_?unavailable|kanban_skills_unavailable"
                    r"|skill '[^']+' not loadable|could not load (?:the )?skills?"
-                   r"|skills? (?:not found|unavailable)", re.I),
+                   r"|skills? (?:not found|unavailable)", re.IGNORECASE),
         "the worker raised kanban_skills_unavailable before its first turn: "
         "the card's skills could not be loaded in {profile}{skill_detail}",
         "drop the unloadable skill from the card (or install it in {profile}), then "
@@ -159,7 +159,7 @@ _FAILURE_RULES: tuple[_FailureRule, ...] = (
     ),
     (
         CAUSE_WORKSPACE_RESOLUTION,
-        re.compile(r"no default_workdir|has workspace_kind=\S+ but no workspace_path", re.I),
+        re.compile(r"no default_workdir|has workspace_kind=\S+ but no workspace_path", re.IGNORECASE),
         "the card's workspace could not be resolved: {workspace_detail}",
         "run `hermes kanban boards set-default-workdir <repo>` (or recreate the card with "
         "`--workspace worktree:<absolute-repo-path>`), then `hermes kanban unblock {task_id}`",
@@ -170,7 +170,7 @@ _FAILURE_RULES: tuple[_FailureRule, ...] = (
             r"terminal provider error|invalid[_ -]?api[_ -]?key|model[_ -]?not[_ -]?found"
             r"|no such model|credential (?:rejected|revoked|invalid)"
             r"|(?:provider|credential|api[_ -]?key|auth)[^\n]{0,80}(?:unauthori[sz]ed|forbidden|\b40[13]\b)",
-            re.I,
+            re.IGNORECASE,
         ),
         "the provider rejected {profile}'s credential or model: {detail}",
         "fix the credential or model for {profile} (`hermes -p {who} auth`), then "
@@ -179,7 +179,7 @@ _FAILURE_RULES: tuple[_FailureRule, ...] = (
     (
         CAUSE_MODEL_CALL_EMPTY,
         re.compile(r"empty response|returned an empty response|returned no content"
-                   r"|no content after all retries|empty_response", re.I),
+                   r"|no content after all retries|empty_response", re.IGNORECASE),
         "the model call returned no content: {detail}",
         "check the provider/model health for {profile} (`hermes -p {who} doctor`), then "
         "`hermes kanban unblock {task_id}`",
@@ -215,7 +215,7 @@ def classify_failure(
         "skill_detail": f" (skill {skill_match.group(1)!r} is not loadable)" if skill_match else "",
         # The stored workspace error already carries the "workspace:" tag; the
         # sentence supplies it, so quoting it twice reads as a stutter.
-        "workspace_detail": re.sub(r"^workspace:\s*", "", detail, flags=re.I)
+        "workspace_detail": re.sub(r"^workspace:\s*", "", detail, flags=re.IGNORECASE)
         or "no error text was captured",
     }
     for cause, signature, reason, resolution in _FAILURE_RULES:

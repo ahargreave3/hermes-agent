@@ -228,7 +228,6 @@ def _load_skill_payload(
     def _give_up(reason: str):
         if failure_sink is not None:
             failure_sink(reason)
-        return None
 
     if _skills_off():
         return _give_up(f'skills are unavailable in this process ({_skills_off_reason()})')
