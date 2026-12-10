@@ -8,10 +8,11 @@ A notice that could not be sent yet is kept, never consumed (#66589). Telegram r
 ``send_path_degraded`` until its first getUpdates of the polling generation succeeds, and a platform
 can still be down when the boot pass runs. The ``.restart_notify.json`` marker used to be unlinked
 in ``finally`` either way, so the /restart confirmation was lost. Both markers (this one and the
-planned-restart ``.restart_pending.json``) are now replayed when the platform reconnects and when an
-adapter's send path heals in place (``_schedule_restart_notice_replay``). A kept requester marker
-expires after ``_RESTART_NOTICE_TTL_SECONDS``, so a chat whose platform never comes back cannot leave
-it behind for good (it also arms the redelivered-/restart guard of the next boot).
+online-notice ``.restart_pending.json``, stamped only when the previous life died uncleanly) are now
+replayed when the platform reconnects and when an adapter's send path heals in place
+(``_schedule_restart_notice_replay``). A kept requester marker expires after
+``_RESTART_NOTICE_TTL_SECONDS``, so a chat whose platform never comes back cannot leave it behind for
+good (it also arms the redelivered-/restart guard of the next boot).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import contextvars
 import json
 import logging
 import time
+from contextlib import suppress
 from typing import Optional
 
 from agent.i18n import t
@@ -41,12 +43,75 @@ def _notice_expired(path) -> bool:
         return True
 
 
+# The ONLY reason the boot pass stamps ``.restart_pending.json``: the previous life had no exit path.
+UNCLEAN_ONLINE_NOTICE_REASON = "unclean_previous_exit"
+
+
 class GatewayRestartNoticeMixin:
     """``_send_restart_notification`` and the replay that retries it (and the planned-restart notice)."""
 
     _restart_notice_lock: Optional[asyncio.Lock] = None
     _restart_notice_context: Optional[contextvars.Context] = None
     _restart_notice_claimed: Optional[str] = None  # the requester marker the boot pass read
+    # This PROCESS already stamped the unclean-death marker. The only reason to skip a stamp: the
+    # boot pass calling twice in one life. A marker read off disk is not proof of that — it may be
+    # the last crash's, left behind by an obligation that could never discharge.
+    _online_notice_stamped_this_boot: bool = False
+
+    def _owe_online_notice_after_unclean_exit(self) -> bool:
+        """Stamp the online-notice marker when the PREVIOUS life died with no exit path.
+
+        Inverted from restart debt: a deliberate stop (CLI ``stop``/``restart``, in-chat restart,
+        ``--replace`` takeover) now says nothing at either end, so the one thing a home chat does
+        need to hear is what it cannot see for itself — a crash, SIGKILL or OOM, announced by the
+        life that comes back. ``record_startup`` carried that verdict onto this life's sentinel
+        (``prior_unclean_exit`` / a watchdog ``prior_exit_reason``); this method is the only
+        writer of ``.restart_pending.json`` left.
+
+        The obligation is per CRASH. A marker already on disk belongs to an earlier life, so it
+        cannot stand in for this life's verdict: it is dropped and this life's crash is announced
+        on its own terms. (Live failure it fixes: a marker held open by an unreachable home channel
+        made the NEXT crash silent, because it read as "still owed from this boot".)
+
+        Returns True when a notice is owed. A crash loop reuses the shutdown notice chain's cap
+        (``gateway.restart_loop_guard``): three announcements, then quiet until the gateway has
+        stayed up longer than the chain gap.
+        """
+        from gateway.run import _planned_restart_notification_path
+        from gateway.restart_notice import write_planned_restart_marker
+
+        if self._online_notice_stamped_this_boot:
+            return False  # once per life: a second pass must not re-announce this crash
+
+        path = _planned_restart_notification_path()
+        if path.exists():
+            # Whatever is on disk predates this life: the pre-inversion CLI/in-band restart debt
+            # (no verdict, deliberate restarts owe no online notice) or a previous crash's marker.
+            # Neither may speak for THIS life — drop it rather than let it suppress a new crash.
+            with suppress(OSError):
+                path.unlink()
+            logger.info(
+                "Discarded a stale online-notice marker from a previous life: the notice is owed per crash"
+            )
+        from gateway.lifecycle_ledger import prior_exit_was_unclean
+
+        if not prior_exit_was_unclean():
+            return False
+        from gateway import restart_loop_guard as rlg
+
+        max_restarts, window, max_gap = self._restart_loop_guard_config()
+        if rlg.notice_loop_tripped(max_restarts, window, max_gap_seconds=max_gap):
+            logger.warning(
+                "Previous gateway life exited uncleanly, but %d crash notices are already out in this "
+                "loop; staying quiet until the gateway stays up. If this is a false positive, delete %s.",
+                max_restarts, path,
+            )
+            return False
+        write_planned_restart_marker(reason=UNCLEAN_ONLINE_NOTICE_REASON)
+        self._online_notice_stamped_this_boot = True
+        rlg.record_notice_delivered()  # spend the slot now: one announcement per life, replay or not
+        logger.warning("Previous gateway life exited uncleanly — owing home channels the online notice")
+        return True
 
     def _note_restart_notice_boot(self) -> None:
         """The boot pass reached a restart notice: from here on, replays may run, in this context."""

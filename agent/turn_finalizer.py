@@ -6,6 +6,7 @@ imported lazily from ``agent.conversation_loop`` (no cycle, same logger name).""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -45,25 +46,165 @@ def _assistant_row_missing_visible_text(msg: dict) -> bool:
     return not flatten_message_text(msg.get("content")).strip()
 
 
+#: Card statuses that mean the card is settled: whatever run this guard would close is
+#: already gone, so the guard must not record a failure against it.
+_TERMINAL_TASK_STATUSES = frozenset({"done", "blocked", "cancelled", "archived"})
+
+#: Run outcomes that mean the card ended in SUCCESS. A budget guard firing after one of
+#: these is looking at a completed card, never a failed one.
+_COMPLETED_RUN_OUTCOMES = frozenset({"completed", "done"})
+
+#: Note stamped on the run whose closing turn spent the final iteration.
+_FINAL_ITERATION_NOTE = "last turn used the final iteration"
+
+
+def _log() -> logging.Logger:
+    """The conversation-loop logger (module scope cannot import it: circular import)."""
+    from agent.conversation_loop import logger as _logger
+    return _logger
+
+
+def _column_text(value: Any) -> Optional[str]:
+    """``value`` when it is real column text, else ``None`` (a test double is not evidence)."""
+    return value if isinstance(value, str) else None
+
+
+def _column_int(value: Any) -> Optional[int]:
+    """``value`` when it is a real integer column, else ``None``."""
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _settled_run_outcome(conn, task_id: str) -> Optional[str]:
+    """The outcome of the run the budget guard would close, when it is ALREADY settled.
+
+    ``None`` means "not provably settled" and the caller keeps its normal path. Anything
+    else is proof that a terminal transition already happened: the card is in a terminal
+    status, or it no longer points at an open run. Only real column values count as
+    evidence — a test double's attributes are not, and inferring settlement from a mock
+    would either skip a legitimate timeout or fabricate one.
+    """
+    try:
+        row = conn.execute(
+            "SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        status = _column_text(row["status"])
+        run_id = _column_int(row["current_run_id"])
+        if status is None and run_id is None:
+            return None  # unreadable row shape: no evidence either way
+        if status in _TERMINAL_TASK_STATUSES:
+            return status
+        if run_id is None:
+            return "closed"  # no active run pointer: the run this guard would end is gone
+        # The dispatcher pins the run this worker was spawned for. When the card has moved
+        # on to a different run (reclaimed and re-claimed while this worker lingered), the
+        # terminal event belongs to whoever owns the card now — recording against the NEW
+        # run would kill a live retry on behalf of a worker that no longer holds the card.
+        pinned_run = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+        if pinned_run.isdigit() and int(pinned_run) != run_id:
+            return f"superseded by run {run_id}"
+        run = conn.execute(
+            "SELECT outcome, ended_at FROM task_runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        if run is None:
+            return "closed"
+        if _column_int(run["ended_at"]) is None:
+            return None  # open run: a timeout may still be recorded against it
+        return _column_text(run["outcome"]) or "closed"
+    except Exception:
+        _log().warning(
+            "kanban budget guard: could not read run state for %s", task_id, exc_info=True
+        )
+        return None
+
+
+def _note_final_iteration_close(
+    conn, task_id: str, api_call_count: int, max_iterations: int
+) -> None:
+    """Stamp the closing-turn note on the run that already completed.
+
+    The completion is terminal, so the guard adds no second terminal event and spends no
+    failure budget; the fact that the final iteration went on closing the card belongs in
+    the run's metadata, where it costs neither the event log nor the breaker.
+    """
+    try:
+        from hermes_cli import kanban_db as _kb
+        row = conn.execute(
+            "SELECT id, metadata FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return
+        run_id = _column_int(row["id"])
+        if run_id is None:
+            return
+        try:
+            metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+        except (TypeError, ValueError):
+            metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        metadata["budget"] = {
+            "note": _FINAL_ITERATION_NOTE,
+            "budget_used": int(api_call_count),
+            "budget_max": int(max_iterations),
+        }
+        with _kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_runs SET metadata = ? WHERE id = ?",
+                (json.dumps(metadata, ensure_ascii=False), run_id),
+            )
+    except Exception:
+        _log().warning(
+            "kanban budget guard: could not note the final-iteration close for %s",
+            task_id, exc_info=True,
+        )
+
+
 def _record_kanban_budget_exhausted(
     kanban_task: str, api_call_count: int, max_iterations: int, logger: logging.Logger
 ) -> None:
     """Record a terminal ``timed_out`` outcome for a kanban worker out of budget.
 
     Routed via ``_record_task_failure`` (not ``kanban_block``) so it counts toward the
-    consecutive-failure circuit breaker. Idempotent via the ``_end_run`` CAS
-    (``WHERE ended_at IS NULL``), so safe from multiple exit paths.
+    consecutive-failure circuit breaker.
 
-    This is a bounded fallback (#87096): the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``)
-    guarantees idempotence — if another path already closed the run this is a no-op — so it is safe to call
-    from multiple exit paths.
+    TERMINAL-COMPLETION GUARD: the check happens here, where the guard fires, not in any
+    renderer. A worker that spent its last iteration on the closing turn — comment +
+    ``kanban_complete`` — leaves a run that is already closed and a card that is already
+    ``done``; the ``_end_run`` CAS (``WHERE ended_at IS NULL``) makes the close a no-op,
+    but the event and the counter are not CAS-guarded, so this used to stamp
+    ``timed_out`` (with ``retry_status: ready``) onto a finished card 4-5 s after its
+    ``completed``. Reversed, that pair re-runs a card that already finished a real
+    service restart. Settlement is therefore asserted before recording anything:
+
+    * already ``completed`` → the completion keeps the single terminal slot, and the
+      spent final iteration is recorded as a note on the closed run (it is not a
+      failure, so it must not feed the block/escalation counter);
+    * any other settlement → nothing to record either; the terminal event already
+      belongs to whoever settled it;
+    * a run the card has moved past (``HERMES_KANBAN_RUN_ID`` no longer the card's run)
+      → nothing to record; that run's event would land on the live retry.
+
+    Idempotent: re-entering after any settlement is a no-op.
     """
     try:
-        from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_db_connect as _kbc
         from hermes_cli import kanban_db_dispatch as _kbd
         _conn = _kbc.connect()
         try:
+            settled = _settled_run_outcome(_conn, kanban_task)
+            if settled is not None:
+                if settled in _COMPLETED_RUN_OUTCOMES:
+                    _note_final_iteration_close(
+                        _conn, kanban_task, api_call_count, max_iterations
+                    )
+                _log().info(
+                    "kanban budget guard: %s is already settled as %s — not recording timed_out",
+                    kanban_task, settled,
+                )
+                return
             _kbd._record_task_failure(
                 _conn,
                 kanban_task,

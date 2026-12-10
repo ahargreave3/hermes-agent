@@ -108,6 +108,12 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
+    # 1b. A run the HOST ended (gateway restart/shutdown) is not the card's fault, so its
+    #     stamped error — which quotes the killed worker's own output — must not re-park the
+    #     retry as a quota/auth blocker. Respawn at once: the restart is over by definition.
+    if latest_run is not None and latest_run["outcome"] == "interrupted":
+        return None
+
     # 2. Quota / auth blocker: retrying immediately will not help.  The text
     #    judged is normally the LATEST ended run's own ``error`` (fallbacks in
     #    ``_blocker_evidence``), not the task-level ``last_failure_error``:

@@ -26,6 +26,7 @@ def build_kanban_policy(connection, params, config):
     try:
         board = kb._require_slug(params['board'])
         path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
+        review_skills: list[str] = []
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             task = kb.get_task(conn, params['task_id'])
@@ -43,8 +44,11 @@ def build_kanban_policy(connection, params, config):
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
-                # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
-                skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+                # Same rule as the dispatcher's review lane: the reviewer always carries the review
+                # skill. Its name and its install-tree fallback live in hermes_cli/kanban_review_skill.py.
+                from hermes_cli.kanban_review_skill import review_lane_fallbacks, review_lane_skills
+                skills = review_lane_skills(skills)
+                review_skills = review_lane_fallbacks(skills)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
@@ -52,7 +56,8 @@ def build_kanban_policy(connection, params, config):
     policy = kanban_launch_policy(task, cwd, config, private)
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
-        skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
+        skills=skills, review_skills=review_skills,
+        goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     context['db'] = str(path)
@@ -300,9 +305,32 @@ def _run_worker_turns(agent, frame, history):
         return result
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        # Hand the reason to the log and the board: `last_output` is what the worker client prints
+        # at exit and what the dispatcher's crash sweep quotes into `last_failure_error`. A failure
+        # raised before the first model call (e.g. a skill this profile cannot load) used to leave
+        # both empty, so the operator saw rc=1 with no explanation.
+        last_output = _failure_output(exc)
         raise
     finally:
         _record_worker_result(context, code, last_output)
+
+
+def _failure_output(exc) -> str:
+    """Redacted, tail-cut text of a pre-turn failure for ``worker_result.last_output``."""
+    try:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_skill_validation import SKILL_UNAVAILABLE_MARKER
+        text = str(exc or '')
+        if not text.startswith(SKILL_UNAVAILABLE_MARKER):
+            if isinstance(exc, KanbanSkillsUnavailable):
+                # The class carries the operator-facing detail; the marker is what the board's
+                # diagnostics key on, so keep both.
+                text = f'{SKILL_UNAVAILABLE_MARKER}: {text}'
+            else:
+                text = f'{type(exc).__name__}: {text}' if text else type(exc).__name__
+        return kb.redact_review_value(text)[-500:]
+    except Exception:
+        return ''
 
 
 def record_start_failure(frame, exc):
@@ -408,11 +436,153 @@ def _stored_conversation(agent):
     return [message.as_openai_message() for message in store.messages.read_conversation(agent.session_id)]
 
 
+class KanbanSkillsUnavailable(ValueError):
+    """A worker's forced skills did not resolve on its profile: fail closed, and say why.
+
+    The message is the operator-facing detail — which skill, which profile — so the managed-worker
+    log, the per-task log and the card all read as a skill problem instead of "Agent crash".
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def skills_unavailable_detail(context, missing, fallback_armed: bool | None = None) -> str:
+    """One operator-facing line per missing skill — the same wording the log, the board and the
+    retry worker share.
+
+    The install-tree fallback records WHY a bundled name produced nothing
+    (``agent.skill_commands.bundled_skill_failure``): a name the install does not ship reads as
+    such, while an exception carries its measured error text. Collapsing both into "not loadable"
+    is what hid the dead review lane's real cause (#review lane).
+
+    *fallback_armed* is the caller's measured answer to "was the install-tree fallback even
+    consulted?". A refusal that cannot say that is the defect this wording exists to prevent: a
+    lane refusing because the *dispatch host never armed the fallback* reads identically to a lane
+    refusing because the skill is missing.
+    """
+    profile = str(context.get('profile') or '').strip()
+    if not profile:
+        # A frame built before ``profile`` was carried still has to name the profile it refused on:
+        # the detail is useless if it says "not loadable on profile ''".
+        try:
+            from hermes_cli.kanban_skill_validation import profile_label_for_home
+            profile = profile_label_for_home()
+        except Exception:  # pragma: no cover — never let the diagnostic lose the refusal
+            profile = ''
+    try:
+        from agent.skill_commands import BUNDLED_LOAD_ERROR, bundled_skill_failure
+    except Exception:  # pragma: no cover — never let the diagnostic lose the refusal
+        BUNDLED_LOAD_ERROR, bundled_skill_failure = None, None
+    parts = []
+    for name in missing:
+        failure = bundled_skill_failure(name) if bundled_skill_failure else None
+        if failure and failure.get('outcome') == BUNDLED_LOAD_ERROR:
+            parts.append(f"skill '{name}' could not be loaded from the install tree: "
+                         f"{failure.get('detail') or 'unknown error'}")
+        elif failure:
+            parts.append(f"skill '{name}' not loadable on profile '{profile}' "
+                         f"(the install tree does not ship it: {failure.get('detail') or 'not found'})")
+        elif fallback_armed is False:
+            parts.append(f"skill '{name}' not loadable on profile '{profile}' "
+                         f"(no install-tree fallback was armed for this attempt)")
+        else:
+            parts.append(f"skill '{name}' not loadable on profile '{profile}'")
+    return '; '.join(parts)
+
+
+def _record_skills_unavailable(context, detail: str) -> None:
+    """Best-effort: stamp the card and append to its worker log before the refusal propagates.
+
+    The stamp is what the board shows immediately; the log line is what the dispatcher's
+    dead-worker diagnostic reads into the run error, so the cause survives the reap that
+    otherwise overwrites the stamp with a generic loss label. Never raises: a board we cannot
+    write must not change the refusal.
+    """
+    import logging
+    log = logging.getLogger(__name__)
+    try:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+            if _bound_worker_matches(conn, context):
+                conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                             (detail[:500], context['task_id']))
+    except Exception:
+        log.exception('kanban skill-unavailable stamp failed')
+    try:
+        from hermes_cli import kanban_db as kb
+        path = kb.worker_log_path(context['task_id'], board=context.get('board'))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as fh:
+            fh.write(detail + '\n')
+    except Exception:
+        log.exception('kanban skill-unavailable log write failed')
+
+
+def review_lane_fallbacks_for(context) -> tuple[list[str], str]:
+    """The install-tree identifiers this attempt may fall back for, and where that was decided.
+
+    The frame's ``review_skills`` is the dispatch host's answer. A host started before that key
+    existed sends nothing, and a review lane that then refuses cannot be told apart from a profile
+    that genuinely lacks the skill — the exact blindness that kept the review lane dead after the
+    fallback was committed. The lane is a fact in the board this worker is bound to, so the worker
+    re-derives it from there instead of trusting a frame that may predate the field.
+
+    Returns ``(identifiers, source)`` with source in ``'frame' | 'board' | 'none'``.
+    """
+    armed = [str(name) for name in (context.get('review_skills') or ()) if str(name or '').strip()]
+    if armed:
+        return armed, 'frame'
+    try:
+        import logging
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli.kanban_review_skill import review_lane_fallbacks
+        with connect_closing(Path(context['db'])) as conn:
+            if kb._retry_status_for_run(conn, context['task_id'], context['run_id']) == 'review':
+                fallbacks = review_lane_fallbacks(context.get('skills') or ())
+                logging.getLogger(__name__).warning(
+                    "review lane: the frame carried no review_skills (%s); re-derived the "
+                    "install-tree fallback %s from the board", context.get('profile'), fallbacks)
+                return [str(name) for name in fallbacks], 'board'
+    except Exception:  # never turn a diagnostic into a different refusal
+        import logging
+        logging.getLogger(__name__).exception(
+            "review lane: could not re-derive the install-tree fallback from the board")
+    return [], 'none'
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
-    skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
+    fallbacks, fallback_source = review_lane_fallbacks_for(context)
+    import logging
+    logging.getLogger(__name__).info(
+        "kanban preload: skills=%s install-tree fallbacks=%s (armed by %s)",
+        context.get('skills'), fallbacks, fallback_source)
+    skills, loaded, missing = build_preloaded_skills_prompt(
+        context['skills'], task_id=agent.session_id,
+        bundled_fallback=fallbacks)
     if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+        # Fail closed: never run a lane without the guidance it was launched for. The review
+        # skill resolves from the install tree when the profile's copy was pruned (see
+        # agent.skill_commands._load_bundled_skill_payload), so reaching this means the skill is
+        # genuinely unloadable here — name it, name the profile, then refuse.
+        from hermes_cli.kanban_skill_validation import SKILL_UNAVAILABLE_MARKER
+        detail = skills_unavailable_detail(context, missing, fallback_armed=bool(fallbacks))
+        profile = str(context.get('profile') or '').strip()
+        if not profile:
+            from hermes_cli.kanban_skill_validation import profile_label_for_home
+            profile = profile_label_for_home()
+        # The marker is what the board diagnostics and the crash sweep key on; the per-profile hint
+        # is what the operator needs in order to fix it. Both ride in the one message the worker
+        # log, last_output and last_failure_error all quote.
+        message = (f"{SKILL_UNAVAILABLE_MARKER}: {detail} — the card requested it and a worker "
+                   f"must not run without it. Skills are per-profile; install it for '{profile}' "
+                   f"or remove it from the card's skills.")
+        _record_skills_unavailable(context, message)
+        raise KanbanSkillsUnavailable(message)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
@@ -439,7 +609,14 @@ def _run_task_turns(agent, frame, history, context):
             return kb.goal_run_status(conn, context['task_id'], context['run_id'])
     def block(reason):
         with connect_closing() as conn:
-            kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
+            kb.block_task(
+                conn, context['task_id'], reason=reason, expected_run_id=context['run_id'],
+                # The goal loop blocks for a human on one of three verdicts; state the
+                # action once here so the card never renders "no resolution recorded".
+                resolution=(
+                    "a human reviews the goal-loop verdict above and either finishes this card "
+                    f"by hand or raises its turn budget, then runs "
+                    f"`hermes kanban unblock {context['task_id']}`"))
     def turn(prompt):
         nonlocal result
         result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),

@@ -22,6 +22,7 @@ from agent.delegation_context import owned_kanban_task
 _TERMINAL_KANBAN_TOOLS = frozenset({
     "kanban_complete",
     "kanban_block",
+    "kanban_escalate",
     "kanban_schedule",
     "kanban_request_review",
     "kanban_request_changes",
@@ -91,7 +92,8 @@ def build_kanban_stop_nudge(
         "2. Call `kanban_complete(summary=..., artifacts=[...])` if the work is done "
         "and needs no review, `kanban_request_review(summary=...)` if it is a code "
         "change that needs same-card review, OR `kanban_block(reason=...)` if you are "
-        "blocked. Reviewers approve with `kanban_complete` or send the card back with "
+        "blocked. Reviewers approve with `kanban_complete` — or a gated landing path's "
+        "`signoff` transition — or send the card back with "
         "`kanban_request_changes(reason=...)`.\n\n"
         "Never end a turn with only a promise of future action. Repeated "
         "protocol violations will block this task and require manual intervention.]"

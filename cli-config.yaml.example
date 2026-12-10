@@ -417,6 +417,16 @@ model:
 # Disable this only when every review is performed manually from the dashboard.
 kanban:
   review_dispatch: true
+  # Cards that land through a release gate (`scripts/release.py` in the gated repo) cannot be
+  # completed without a recorded verdict: no `signoff:`, no `release:` marker and no
+  # `release-gate refused:` marker means `kanban_complete` is refused, because the gate would
+  # have nothing to release. List each gated repo's own policy file — its `repo:` line is read,
+  # so the gate stays the one source of truth. Empty (the default) gates no repo.
+  # release_gate_policies:
+  #   - C:/Users/Andrew/projects/agh3-ai-os/release-gate.yaml
+  # Comment authors whose written word (`approve`, `deploy`, `override`, `ship`) closes a gated
+  # card without the gate. Andrew's own identities only — an agent name here is self-licensing.
+  # release_gate_approvers: ["andrew", "U0ANY8LJSPR"]
 
 # =============================================================================
 # Terminal Tool Configuration

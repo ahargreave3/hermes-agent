@@ -189,7 +189,10 @@ _SPECS = [
         _arg("--skill", action="append", default=[], dest="skills",
              help="Skill to force-load into the worker (repeatable). The kanban "
                   "lifecycle is already injected automatically. Example: --skill "
-                  "translation --skill github-code-review"),
+                  "translation --skill github-code-review. Skills are per-profile: the "
+                  "name is resolved against the ASSIGNEE profile and creation is refused "
+                  "if that profile cannot load it (a skill installed under 'default' is "
+                  "invisible to a named profile)."),
         _arg("--max-retries", type=int, metavar="N",
              help="Per-task override for the consecutive-failure "
                   f"circuit breaker. Trip on the Nth failure — e.g. --max-retries 1 blocks on the "
@@ -225,6 +228,15 @@ _SPECS = [
              help="Parallel worker card (repeatable)"),
         _arg("--verifier", required=True, help="Verifier profile"),
         _arg("--synthesizer", required=True, help="Synthesizer/writer profile"),
+        _arg("--verifier-skill", action="append", default=None, dest="verifier_skills", metavar="SKILL",
+             help="Skill to force-load on the verifier card (repeatable; default: "
+                  "requesting-code-review). Resolved against the --verifier profile and refused "
+                  "when that profile cannot load it"),
+        _arg("--synthesizer-skill", action="append", default=None, dest="synthesizer_skills",
+             metavar="SKILL",
+             help="Skill to force-load on the synthesizer card (repeatable; default: humanizer). "
+                  "Resolved against the --synthesizer profile and refused when that profile cannot "
+                  "load it"),
         _TENANT,
         _PRIORITY,
         _arg("--created-by", help="Creator/anchor profile"),
@@ -302,7 +314,9 @@ _SPECS = [
                   '"tests_run": 12}\'). Stored on the closing run.'),
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
-                  "even without owning its run (closes the worker's run)."),
+                  "even without owning its run (closes the worker's run). Does NOT "
+                  "waive the review-verdict rule — a review-lane run still needs a "
+                  ">=40-char summary plus verdict/approved (and commit/branch)."),
     ], help="Mark one or more tasks done"),
     _cmd("edit", [
         _TASK_ID,
@@ -322,7 +336,17 @@ _SPECS = [
                   "blocked for a human; 'transient' marks a maybe-flaky failure. "
                   "Repeated same-kind re-blocks after unblock route the task to "
                   "triage to break unblock loops. Omit for a generic block."),
+        _arg("--resolution",
+             help="One sentence: the exact action that unblocks this card, and whose it is. "
+                  "Rendered as 'To unblock' next to the reason. Required by the "
+                  "kanban_block tool for needs_input/capability blocks."),
     ], help="Mark one or more tasks blocked"),
+    _cmd("escalate", [
+        _TASK_ID,
+        _arg("question", nargs="*", help="The decision/approval/answer that is pending (recorded on the card)"),
+        _arg("--target", help="Human to notify: a name from kanban.escalation_channels "
+                             "(default: kanban.default_escalation_target)."),
+    ], help="Escalate a task to a human: notify their channel and park the card blocked"),
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),

@@ -24,7 +24,14 @@ _UNION_META_KEYS = ("title", "description", "default", "examples")  # copied ont
 
 
 def _empty_object() -> dict:
-    return {"type": "object", "properties": {}, "required": []}
+    """The free-form object every "no recoverable schema" position becomes.
+
+    ``additionalProperties: true`` is explicit on purpose: JSON Schema already
+    defaults it to true, but a strict tool-call decoder reads a bare
+    ``properties: {}`` as a CLOSED object and emits exactly ``{}`` for it, so the
+    model could never send a key (kanban_complete.metadata, card t_15737623).
+    """
+    return {"type": "object", "properties": {}, "required": [], "additionalProperties": True}
 
 
 def _rewrite(schema: Any, fn: Callable[[dict], Any]) -> Any:
@@ -371,6 +378,14 @@ def _sanitize_node(node: Any, path: str) -> Any:
     if out.get("type") == "object":
         if not isinstance(out.get("properties"), dict):
             out["properties"] = {}
+        # A free-form object (none declared) must SAY it is open. JSON Schema defaults
+        # ``additionalProperties`` to true, but a strict tool-call decoder reads
+        # ``properties: {}`` as a closed object and emits exactly ``{}`` for it — the
+        # model never gets to send a key (kanban_complete.metadata arrived as {} on
+        # OpenRouter/Wafer serving deepseek-v4.1; card t_15737623). Explicit is the only
+        # form every route honours; a declared schema/bool is left alone.
+        if not out["properties"] and "additionalProperties" not in out:
+            out["additionalProperties"] = True
         # Always emit a list: ``required: []`` is valid everywhere, while a missing or
         # non-list key reads as ``null`` on strict OpenAI-compatible proxies (#56123).
         required = out.get("required")

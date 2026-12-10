@@ -36,6 +36,7 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
+from hermes_cli import kanban_skill_validation as ksv
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 
 log = logging.getLogger(__name__)
@@ -189,7 +190,30 @@ def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
     # Start of the current task_runs row (``tasks.started_at`` is the FIRST-EVER
     # start; after a retry the run clock must tick from the fresh run).
     d["current_run_started_at"] = current_run_started_at
+    # "Blocked because" / "To unblock" for a blocked card. Without this the board
+    # showed only the dispatcher's category ("Agent crash x2"), which is the
+    # complaint this field answers.
+    d["block_view"] = _stored_block_view(task)
     return d
+
+
+def _stored_block_view(task: kanban_db.Task) -> Optional[dict[str, Any]]:
+    """The block record a card carries on ``tasks`` itself, as the drawer/card shape.
+
+    Stored-record only: the board list must not read worker logs per card. The
+    card detail endpoint re-renders through ``kanban_block_cause.block_view_dict``
+    with that card's events, so a legacy card (NULL record) still gets its cause
+    and next action there.
+    """
+    if task.status != "blocked" or not (task.block_reason or task.block_resolution):
+        return None
+    from hermes_cli import kanban_block_cause as kbc_block
+
+    view = kbc_block.block_view(
+        task_id=task.id, block_cause=task.block_cause, block_reason=task.block_reason,
+        block_resolution=task.block_resolution, block_kind=task.block_kind)
+    return {"cause": view.cause, "reason": view.reason, "resolution": view.resolution,
+            "recorded": view.recorded}
 
 
 def _attachment_dict(a: kanban_db.Attachment) -> dict[str, Any]:
@@ -398,10 +422,18 @@ def get_task(
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
         _attach_diagnostics(task_d, _compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
+        events = kanban_db.list_events(conn, task_id)
+        if task.status == "blocked":
+            # Full render: stored record first, then the card's own events, then a
+            # classification of the stored failure (the drawer may read the worker
+            # log; the board list must not, hence the two paths).
+            from hermes_cli import kanban_block_cause as kbc_block
+
+            task_d["block_view"] = kbc_block.block_view_dict(task, events, board=board)
         return {
             "task": task_d,
             "comments": [asdict(c) for c in kanban_db.list_comments(conn, task_id)],
-            "events": [asdict(e) for e in kanban_db.list_events(conn, task_id)],
+            "events": [asdict(e) for e in events],
             "attachments": [_attachment_dict(a) for a in kanban_db.list_attachments(conn, task_id)],
             "links": links,
             "link_tasks": _link_tasks(conn, links),
@@ -436,6 +468,13 @@ class CreateTaskBody(BaseModel):
 
 @router.post("/tasks")
 def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
+    # A forced skill the ASSIGNEE profile cannot load is refused HERE, in the same shape
+    # `kanban create` prints: create used to accept it and the worker then died rc=1 with an empty
+    # log. Validated before the connection opens, so a refusal cannot write a card. Unassigned
+    # cards and `plugin:skill` identifiers resolve through ``check_card_skills`` unchanged.
+    problem = ksv.check_card_skills(payload.assignee, payload.skills)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
     with _board_conn(board) as (board, conn), _value_error_400():
         # CreateTaskBody field names match create_task's keyword parameters.
         task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **payload.model_dump())
@@ -540,6 +579,10 @@ class UpdateTaskBody(BaseModel):
     body: Optional[str] = None
     result: Optional[str] = None
     block_reason: Optional[str] = None
+    # ``block_kind``/``block_resolution`` are the structured half of a block: the
+    # kind routes it, the resolution is the one-sentence action a human reads.
+    block_kind: Optional[str] = None
+    block_resolution: Optional[str] = None
     # Handoff fields forwarded to complete_task on -> 'done' (parity with ``hermes kanban complete``).
     summary: Optional[str] = None
     metadata: Optional[dict] = None
@@ -596,7 +639,9 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
 _STATUS_HANDLERS: dict[str, Any] = {
     "done": lambda conn, tid, p: kanban_db.complete_task(
         conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
-    "blocked": lambda conn, tid, p: kanban_db.block_task(conn, tid, reason=getattr(p, "block_reason", None)),
+    "blocked": lambda conn, tid, p: kanban_db.block_task(
+        conn, tid, reason=getattr(p, "block_reason", None),
+        kind=getattr(p, "block_kind", None), resolution=getattr(p, "block_resolution", None)),
     "scheduled": lambda conn, tid, p: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
     "review": lambda conn, tid, p: kanban_db.request_review(
         conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
@@ -1522,7 +1567,13 @@ async def export_board_endpoint(slug: str, body: ExportBoardBody):
 
 @router.post("/boards/import")
 async def import_board_endpoint(body: ImportBoardBody):
-    """Import a board archive as a NEW board; return the landed board."""
+    """Import a board archive as a NEW board; return the landed board.
+
+    Deliberately NOT skill-validated: an import is a whole-board restore and must reproduce the
+    archive verbatim. Refusing it because this host lacks a profile's skill would make a backup
+    unrestorable before those profiles are provisioned; the per-card run-time refusal still names
+    the skill and profile when a worker is dispatched.
+    """
     from hermes_cli import kanban_transfer
 
     archive = (body.archive or "").strip()

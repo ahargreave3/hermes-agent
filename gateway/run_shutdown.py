@@ -33,7 +33,7 @@ from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged
 from gateway.run_shutdown_home_notice import (
     HOME_NOTICE_MUTED,
     GatewayHomeShutdownNoticeMixin,
-    settle_home_online_notice_debt,
+    settle_home_shutdown_notice,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
@@ -1751,8 +1751,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # Notify all chats with active agents BEFORE draining — adapters are still connected here.
         await self._notify_active_sessions_of_shutdown()
         # Settle now, not only at exit: a process killed mid-drain (supervisor deadline) has already
-        # sent its goodbye, so it must spend its loop slot and owe the "online" before the drain starts.
-        settle_home_online_notice_debt(self)
+        # sent its goodbye, so it must spend its loop slot before the drain starts.
+        settle_home_shutdown_notice(self)
         logger.info("Shutdown phase: notify_active_sessions done at +%.2fs", ctx.elapsed())
 
     async def _stop_drain_active_work(self, timeout: float, ctx: GatewayShutdownMixin._StopContext) -> None:
@@ -2027,16 +2027,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # Stuck-loop counter: sessions active across 3 consecutive restarts are auto-suspended next boot.
         if ctx.active_agents:
             self._increment_restart_failure_counts(set(ctx.active_agents.keys()))
-        if self._restart_requested and self._restart_command_source is None:
-            # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
-            # file, and a rename on either side must not strand the other's write.
-            from gateway.restart_notice import write_planned_restart_marker
-            with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
-                write_planned_restart_marker(
-                    via_service=bool(self._restart_via_service),
-                    detached=bool(self._restart_detached),
-                )
-        settle_home_online_notice_debt(self)
+        settle_home_shutdown_notice(self)
         if self._restart_requested and self._restart_via_service:
             # Exit 75 + ``RestartForceExitStatus=75``: systemd replaces us without a racing helper.
             self._exit_code = GATEWAY_SERVICE_RESTART_EXIT_CODE

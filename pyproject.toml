@@ -584,6 +584,14 @@ dev = [
   "pytest==9.1.1",
   "pytest-asyncio==1.4.0",
   "mcp==2.3.0",
+  # jsonschema validates deferred-arg payloads (tools/deferral.py) and plugin LLM
+  # structured output, and until now reached us only as a transitive of mcp: any
+  # dev/test env rebuild dropped it and test_tool_search's schema-probe tests fell
+  # through to the fail-open path instead of asserting. Pin it here so dev/test
+  # environments match the version the production install env resolves.
+  # tests/tools/test_tool_search.py deliberately does NOT importorskip() it: a
+  # missing validator must fail, not skip.
+  "jsonschema==4.26.0",
   "httpx2==2.15.1",
   "starlette==1.9.0",
   "ty==1.1.0",

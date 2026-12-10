@@ -1,9 +1,9 @@
-"""``gateway restart --all`` owes the same "Gateway online" notice as ``gateway restart``.
+"""``gateway restart --all`` stamps NO online notice: a deliberate restart is quiet.
 
-The verb stops the host multiplexer through a service call or a SIGTERM, then starts it again, so
-the old process never runs the in-band restart path that stamps ``.restart_pending.json``. Without a
-marker the next boot reads a plain stop and every home channel stays silent — the same gap #142515
-describes for the Windows CLI restart, on every OS.
+The verb stops the host multiplexer through a service call or a SIGTERM and starts it again. It used
+to stamp ``.restart_pending.json`` after the stop so home channels heard "Gateway online", which made
+every operator restart cost two messages. The boot notice now fires only for a previous life with no
+exit path, so the verb must not write the marker.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ def hermes_home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_restart_all_stamps_the_marker_after_the_host_is_stopped(hermes_home, monkeypatch):
+def test_restart_all_stamps_no_marker(hermes_home, monkeypatch):
     from hermes_cli import gateway as gw
 
     marker = hermes_home / ".restart_pending.json"
@@ -47,5 +47,6 @@ def test_restart_all_stamps_the_marker_after_the_host_is_stopped(hermes_home, mo
     # The verb itself, exactly as the CLI dispatches it.
     gw._restart_all(system=False)
 
-    assert seen["marker_at_stop"] is False, "the still-draining old host must not see the marker"
-    assert seen["marker_at_start"] is True, "the restarted host's boot pass reads this marker"
+    assert seen["marker_at_stop"] is False
+    assert seen["marker_at_start"] is False, "a deliberate restart must not owe an online notice"
+    assert not marker.exists()

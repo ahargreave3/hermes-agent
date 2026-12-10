@@ -31,6 +31,7 @@ from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import project_from_source_task
+from hermes_cli.kanban_block_cause import BLOCK_CAUSES, derived_resolution
 from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -109,7 +110,18 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
+# ``BLOCK_CAUSES`` (the ``tasks.block_cause`` enum) lives with its classifier in
+# ``hermes_cli.kanban_block_cause`` and is imported at module top.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+
+# Block kinds whose blocker is a person or a hard wall (access, credentials, an
+# approval word) rather than a decomposition problem. The loop breaker must NOT
+# hand these to ``triage``: triage is the decomposer's inbox, and decomposing a
+# card that is waiting on a human turns one parked card into a workgraph that
+# freezes the original behind its own children (2026-12-09, t_19e0f24f: five
+# children minted, three of them redoing finished work, parent stuck in todo).
+# They stay ``blocked`` and are marked escalated for the human instead.
+HUMAN_BLOCK_KINDS = frozenset({"needs_input", "capability"})
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
@@ -638,6 +650,13 @@ class Task:
     # VALID_BLOCK_KINDS or None (legacy); kept across unblock so a same-kind re-block reads as a loop.
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
+    # The block RECORD: what stopped it and what unblocks it, in one sentence each.
+    # ``block_cause`` is one of ``kanban_block_cause.BLOCK_CAUSES`` (NULL = legacy
+    # block, classified at render time); ``block_resolution`` is NULL on cards
+    # parked before the record existed (rendered as "no resolution recorded").
+    block_cause: Optional[str] = None
+    block_reason: Optional[str] = None
+    block_resolution: Optional[str] = None
     completion_contract: Optional[str] = None
     scheduled_until: Optional[int] = None    # epoch wake deadline of a ``scheduled`` park
 
@@ -676,6 +695,7 @@ _TASK_OPTIONAL_COLUMNS = (
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
     "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+    "block_cause", "block_reason", "block_resolution",
 )
 
 
@@ -880,7 +900,18 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Wake deadline (epoch) set by ``schedule_task`` from ``--until`` / a
     -- SCHEDULED_UNTIL marker; the dispatcher tick wakes due parks. NULL =
     -- event-park, woken only by unblock.
-    scheduled_until      INTEGER
+    scheduled_until      INTEGER,
+    -- What stopped it, as data rather than prose: one of
+    -- ``kanban_block_cause.BLOCK_CAUSES``. NULL on cards parked before the record
+    -- existed (rendered by classifying the stored failure error).
+    block_cause          TEXT,
+    -- One sentence: what stopped the card. Written by ``block_task`` (worker,
+    -- dispatcher breaker, escalation) so the board never shows a category
+    -- ("Agent crash") where a cause was knowable.
+    block_reason         TEXT,
+    -- One sentence: the exact action that unblocks it, and whose it is. NULL on
+    -- legacy blocks — rendered as "no resolution recorded", never an empty row.
+    block_resolution     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2292,6 +2323,12 @@ def release_stale_claims(
     with ``consecutive_failures`` stuck at 0, so the breaker never trips.
     ``reclaim_task`` (operator path) deliberately resets the counter instead.
 
+    The one exception is an attempt its owner settled ``interrupted`` (its gateway generation
+    ended mid-turn) with no ``worker_lost`` record: that run books as ``interrupted`` and
+    charges nothing, because the card never ran to a verdict of its own. Those ids are also
+    exposed on ``release_stale_claims.last_interrupted`` so the dispatcher's tick line can
+    report them apart from ``reclaimed``.
+
     A host-local worker that is still alive gets its claim *extended* instead
     (a slow model can sit longer than the TTL inside one tool-free call, so no
     heartbeat) — unless ``last_heartbeat_at`` is older than
@@ -2312,6 +2349,7 @@ def release_stale_claims(
     """
     now = int(time.time())
     reclaimed = 0
+    interrupted_ids: list[str] = []
     host_prefix = _host_prefix()
     stale = conn.execute(
         "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
@@ -2320,7 +2358,13 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
+    from hermes_cli.kanban_owner_recovery import (
+        owner_attempt_interrupted, owner_lost_worker, owner_reclaim_blocked,
+        owner_reclaim_blocked_after_kill, reclaim_error,
+    )
+    from hermes_cli.kanban_db_dispatch import (
+        INFRA_RESTART_CAUSE, INFRA_RESTART_OUTCOME,
+    )
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -2351,6 +2395,12 @@ def release_stale_claims(
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
+            # The owner's own ledger says a gateway generation ended mid-attempt and recorded
+            # no lost managed worker: the card never got a verdict, so the run books as
+            # interrupted and charges no failure. A ``worker_lost`` record means the worker
+            # itself died, which stays a failure.
+            interrupted = (owner_attempt_interrupted(conn, row["id"])
+                           and not owner_lost_worker(conn, row["id"]))
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -2374,17 +2424,26 @@ def release_stale_claims(
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
                     "retry_status": retry_status,
+                    **({"cause": INFRA_RESTART_CAUSE, "interrupted": True, "infrastructure": True}
+                       if interrupted else {}),
                 },
+                outcome=INFRA_RESTART_OUTCOME if interrupted else "reclaimed",
             )
             reclaimed += 1
+            if interrupted:
+                interrupted_ids.append(row["id"])
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
+        # An interruption is the host's, not the card's: it stamps the error and charges nothing.
         _record_task_failure(
             conn, row["id"], error,
-            outcome="reclaimed", failure_limit=failure_limit,
+            outcome=INFRA_RESTART_OUTCOME if interrupted else "reclaimed",
+            failure_limit=failure_limit,
             release_claim=False, end_run=False,
+            infrastructure=interrupted,
             event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+            board=get_current_board(),
         )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
@@ -2393,19 +2452,27 @@ def release_stale_claims(
                 assignee=row["assignee"], run_id=run_id, worker_pid=_opt_int(row["worker_pid"]),
                 heartbeat_stale=bool(heartbeat_stale), retry_status=retry_status,
             )
+    # Side channel (public return stays the int it always was): the dispatcher reads this to
+    # report host interruptions apart from reclaims in its one-line tick summary.
+    release_stale_claims.last_interrupted = interrupted_ids  # type: ignore[attr-defined]
     return reclaimed
 
 
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
+    outcome: str = "reclaimed",
 ) -> Optional[int]:
-    """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event
-    (payload merged with the termination report). Caller holds the txn."""
+    """Close the active run as ``outcome`` (default ``reclaimed``) and emit the matching event
+    (payload merged with the termination report). Caller holds the txn.
+
+    ``outcome='interrupted'`` books a reclaim the HOST caused (its gateway generation went
+    away mid-attempt) as the host's event, not as a claim the card let expire.
+    """
     run_id = _end_run(
-        conn, task_id, outcome="reclaimed", status="reclaimed", error=error, metadata=termination,
+        conn, task_id, outcome=outcome, status=outcome, error=error, metadata=termination,
     )
     payload.update(termination)
-    _append_event(conn, task_id, "reclaimed", payload, run_id=run_id)
+    _append_event(conn, task_id, outcome, payload, run_id=run_id)
     return run_id
 
 
@@ -2571,8 +2638,51 @@ class EmptyCompletionError(ValueError):
         )
 
 
+class ReviewVerdictError(ValueError):
+    """``complete_task`` refused: a review-lane run tried to close the card with
+    something that is not a verdict (stub summary, or missing/disagreeing
+    ``verdict``/``approved``, or a diff card without ``commit``/``branch``).
+    ``.problems`` names each offending field. Nothing was mutated, so the run
+    stays open for a corrected retry. A ``ValueError`` so tool error handlers
+    treat it as recoverable."""
+
+    def __init__(self, task_id: str, problems: Iterable[str]):
+        self.task_id = task_id
+        self.problems = list(problems)
+        super().__init__(review_verdict_refusal_body(self.problems))
+
+
 class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
+
+
+class SignedOffCardError(ValueError):
+    """``complete_task`` refused: the card carries the release gate's ``signoff:``
+    verdict and the gate has not released it.
+
+    Only a release gate writes that comment, so its presence *is* the gated-repo
+    test — no repo lookup is needed in the kernel. Approving a gated card is
+    ``signoff``, which leaves the card in ``review`` because that is the only
+    column the gate reads; ``done`` cannot be reopened, so completing a signed-off
+    card is the silent-release-loss bug this fence exists to stop (four reviewer
+    completions on 2026-12-08 read `done` while ``main`` stayed put). A
+    ``ValueError`` so tool error handlers treat it as recoverable: nothing was
+    mutated and the run stays open for the correct transition.
+    """
+
+    def __init__(self, task_id: str, *, by: str = "", sha: str = ""):
+        self.task_id = task_id
+        detail = ""
+        if sha:
+            detail = f" ({by or 'a desk'} approved {sha[:12]})"
+        super().__init__(
+            f"{task_id} carries a release-gate `signoff:` verdict{detail}, so this card is "
+            "gated and must stay in `review` — the release gate reads only that column, and "
+            "`done` cannot be reopened, so completing it strands the approved work. Leave the "
+            "card in `review` (hand it back with kanban_request_review); the gate completes it "
+            "after Andrew releases it. A repo with no release gate has no signoff verdict and "
+            "still completes normally."
+        )
 
 
 class LiveClaimError(ValueError):
@@ -2587,6 +2697,24 @@ class LiveClaimError(ValueError):
             f"{task_id} is running under a live worker claim; pass expected_run_id "
             "(worker ownership) or force=True (explicit operator override) instead "
             "of closing the live run"
+        )
+
+
+class EscalationPendingError(ValueError):
+    """``complete_task`` refused: the card's newest escalation was never
+    delivered, so closing it would repeat the silent-drop bug this state exists
+    to prevent. Retry ``kanban_escalate`` once the channel is configured, or pass
+    ``force=True`` as an explicit operator override. A ``ValueError`` so tool
+    error handlers treat it as recoverable."""
+
+    def __init__(self, task_id: str, reason: Optional[str] = None):
+        self.task_id = task_id
+        self.reason = reason
+        detail = f" ({reason})" if reason else ""
+        super().__init__(
+            f"completion blocked: {task_id} has an undelivered escalation{detail}; "
+            "retry kanban_escalate after fixing the channel configuration "
+            "(kanban.escalation_channels) or pass force=True to override"
         )
 
 
@@ -2626,6 +2754,12 @@ def complete_task(
     or ``summary``, or a stripped result already stored on the card. Empty or
     whitespace-only evidence raises :class:`EmptyCompletionError` after an
     auditable event. Approving a card out of ``review`` stays exempt.
+    A review-lane completion (completing run's profile ``reviewer``, or a claim
+    opened out of ``review``) is a VERDICT and must also carry a >=40-char
+    ``summary``, a ``verdict``/``approved`` pair that agree, and — on a card
+    with a diff — ``commit`` (40-char sha) plus ``branch``; otherwise
+    :class:`ReviewVerdictError` and nothing is mutated. Implementer handoffs
+    are untouched.
     """
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
@@ -2634,6 +2768,17 @@ def complete_task(
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
+    review_verdict_gate(
+        conn, task_id, summary=summary, metadata=metadata,
+        expected_run_id=expected_run_id, force=force,
+    )
+    # A signed-off gated card is released from `review` by the gate, never closed
+    # by the desk: `done` is the column the gate cannot read.
+    signed_off_completion_gate(conn, task_id, force=force)
+    # The same rule from the other side: a gated card cannot reach `done` without a
+    # recorded verdict either, or the work strands with nothing for the gate to release.
+    verdict_required_completion_gate(conn, task_id, force=force)
+    _gate_undelivered_escalation(conn, task_id, force=force)
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
@@ -2773,6 +2918,222 @@ def _gate_empty_completion(
             },
         )
     raise EmptyCompletionError(task_id)
+
+
+# --- Review-lane verdict gate -------------------------------------------------
+# A completion on a review-lane run is a VERDICT, not a handoff: it is the
+# record that closes someone else's card. Prose in a reviewer skill cannot
+# refuse a tool call, so the shape is enforced here (see t_f0d3d05e).
+
+REVIEW_VERDICT_MIN_SUMMARY_CHARS = 40
+REVIEW_VERDICT_VALUES = ("approved", "changes_requested")
+REVIEW_VERDICT_PROFILE = "reviewer"
+_REVIEW_VERDICT_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_DIFF_METADATA_KEYS = ("commit", "diff_files")
+
+# Appended to every refusal so the retry does not have to guess the shape. Three
+# reviewer runs on 2026-12-08/09 read "approved" as prose in their summary and
+# sent `verdict` without the boolean, so the requirement is stated in the error
+# the worker actually reads rather than left implied by the word.
+_REVIEW_VERDICT_SHAPE_HINT = (
+    " Required metadata: `verdict` = approved or changes_requested, `approved` as "
+    "the boolean true/false (not the word in your prose, not a string like \"true\"), "
+    "and, for a card that carries code, the full 40-char lowercase `commit` plus the "
+    "reviewed `branch`."
+)
+
+
+def review_verdict_refusal_body(problems: Iterable[str]) -> str:
+    """The shared refusal text: names the offending field(s), spells out the shape
+    the retry must carry, and says the card is untouched, so the worker retries
+    with a corrected handoff."""
+    return (
+        f"this is a reviewer verdict but {' and '.join(problems)}. Nothing changed — "
+        "post the verdict as a comment, then retry with the full handoff."
+        + _REVIEW_VERDICT_SHAPE_HINT
+    )
+
+
+def _completing_run(
+    conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int] = None,
+) -> Optional[Run]:
+    """The run this completion closes: the caller's own run when it proved
+    ownership, else the card's current run."""
+    run_id = int(expected_run_id) if expected_run_id is not None else _current_run_id(conn, task_id)
+    return get_run(conn, run_id) if run_id is not None else None
+
+
+def is_review_verdict_completion(
+    conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int] = None,
+) -> bool:
+    """True when this completion is a review verdict rather than an
+    implementer handoff.
+
+    Two independent signals, either sufficient: the completing run's profile is
+    ``reviewer``, or the card's CURRENT claim was opened out of ``review``
+    (``claimed`` event with ``source_status=review``). A human closing a card
+    that merely sits in ``review`` with no live claim is not a review run and
+    keeps the documented manual-approval path.
+    """
+    run = _completing_run(conn, task_id, expected_run_id)
+    if run is not None and (run.profile or "").strip() == REVIEW_VERDICT_PROFILE:
+        return True
+    row = conn.execute(
+        "SELECT status, claim_lock FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None or row["status"] != "running" or not row["claim_lock"]:
+        return False
+    return _retry_status_for_run(conn, task_id, run.id if run is not None else None) == "review"
+
+
+def _card_carried_diff(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when this card has code behind it: a ``branch_name``, or any run
+    that recorded ``changed_files`` / a ``commit`` / ``diff_files``."""
+    row = conn.execute("SELECT branch_name FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None and (row["branch_name"] or "").strip():
+        return True
+    for prior in list_runs(conn, task_id):
+        meta = prior.metadata if isinstance(prior.metadata, dict) else {}
+        changed = meta.get("changed_files")
+        if isinstance(changed, str):
+            if changed.strip():
+                return True
+        elif isinstance(changed, (list, tuple, set)):
+            if any(str(item).strip() for item in changed):
+                return True
+        for key in _DIFF_METADATA_KEYS:
+            # Presence, not truthiness: a run that recorded the key at all was
+            # reporting code, even when the value came through empty.
+            if key in meta:
+                return True
+    return False
+
+
+def review_verdict_problems(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    expected_run_id: Optional[int] = None,
+) -> list[str]:
+    """Every way this completion fails to be a verdict; empty when it is one
+    (or when the completion is an implementer handoff, which is untouched).
+
+    Only ``summary`` satisfies the length rule — ``result`` and
+    ``metadata['summary']`` are ignored, which is the loophole being closed.
+    """
+    if not is_review_verdict_completion(conn, task_id, expected_run_id):
+        return []
+    problems: list[str] = []
+    text = summary.strip() if isinstance(summary, str) else ""
+    if len(text) < REVIEW_VERDICT_MIN_SUMMARY_CHARS:
+        unit = "char" if len(text) == 1 else "chars"
+        problems.append(f"summary is {len(text)} {unit} (<{REVIEW_VERDICT_MIN_SUMMARY_CHARS})")
+    md = metadata if isinstance(metadata, dict) else {}
+    verdict = md.get("verdict")
+    approved = md.get("approved")
+    verdict_ok = isinstance(verdict, str) and verdict in REVIEW_VERDICT_VALUES
+    missing: list[str] = []
+    invalid: list[str] = []
+    if "verdict" not in md or verdict is None:
+        missing.append("verdict")
+    elif not verdict_ok:
+        invalid.append(
+            f"metadata.verdict={verdict!r} is not one of {'/'.join(REVIEW_VERDICT_VALUES)}")
+    if "approved" not in md or approved is None:
+        missing.append("approved")
+    elif not isinstance(approved, bool):
+        invalid.append(f"metadata.approved={approved!r} is not a bool")
+    elif verdict_ok and approved != (verdict == "approved"):
+        invalid.append(
+            f"metadata.approved={approved} disagrees with verdict={verdict!r}")
+    if _card_carried_diff(conn, task_id):
+        commit = md.get("commit")
+        branch = md.get("branch")
+        if "commit" not in md or commit is None:
+            missing.append("commit")
+        elif not (isinstance(commit, str) and _REVIEW_VERDICT_COMMIT_RE.match(commit)):
+            invalid.append(
+                f"metadata.commit={commit!r} is not a 40-char lowercase sha")
+        if "branch" not in md or branch is None:
+            missing.append("branch")
+        elif not isinstance(branch, str):
+            invalid.append(f"metadata.branch={branch!r} is not a string")
+        elif not branch.strip():
+            invalid.append("metadata.branch is empty")
+    if missing:
+        problems.append("metadata is missing " + ", ".join(missing))
+    problems.extend(invalid)
+    return problems
+
+
+def review_verdict_gate(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    summary: Optional[str],
+    metadata: Optional[dict],
+    expected_run_id: Optional[int] = None,
+    force: bool = False,
+) -> None:
+    """Refuse a stub close of a review-lane run before any state is written.
+
+    ``force`` does NOT bypass this gate: a review verdict has no operator
+    override, because a forced stub close is exactly the evidence loss the gate
+    exists to prevent (``--force`` still overrides the live-claim fence and the
+    escalation fence, which are ownership questions rather than evidence ones).
+    The parameter is kept for call-site compatibility. The refusal is
+    auditable: a ``completion_blocked_stub_verdict`` event lands before the
+    raise, and the card plus its run are untouched.
+    """
+    problems = review_verdict_problems(
+        conn, task_id, summary=summary, metadata=metadata,
+        expected_run_id=expected_run_id,
+    )
+    if not problems:
+        return
+    md = metadata if isinstance(metadata, dict) else {}
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "completion_blocked_stub_verdict",
+            {
+                "problems": problems,
+                "summary_preview": _first_line(summary, 200) or None,
+                "verdict": md.get("verdict"),
+                "approved": md.get("approved"),
+            },
+        )
+    raise ReviewVerdictError(task_id, problems)
+
+
+def _gate_undelivered_escalation(
+    conn: sqlite3.Connection, task_id: str, *, force: bool,
+) -> None:
+    """Refuse to close a card whose newest escalation was never delivered.
+
+    ``force=True`` is the explicit operator override (same escape hatch as the
+    live-claim fence). The refusal is auditable: a
+    ``completion_blocked_escalation`` event lands before the raise, and the card
+    is untouched (the gate runs before the main write txn).
+    """
+    if force:
+        return
+    from hermes_cli.kanban_db_escalation import COMPLETION_BLOCKED_EVENT, pending_escalation
+
+    pending = pending_escalation(conn, task_id)
+    if pending is None:
+        return
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, COMPLETION_BLOCKED_EVENT,
+            {
+                "target": pending.get("target"),
+                "reason": pending.get("reason"),
+                "escalation_at": pending.get("at"),
+            },
+        )
+    raise EscalationPendingError(task_id, pending.get("reason"))
 
 
 def _stage_completion_artifacts(
@@ -3089,9 +3450,22 @@ def edit_task(
     return True
 
 
+def _open_parent_names(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """``"<id> (<title>)"`` for every parent still holding this card open."""
+    rows = conn.execute(
+        "SELECT l.parent_id, t.title FROM task_links l "
+        "JOIN tasks t ON t.id = l.parent_id "
+        "WHERE l.child_id = ? AND t.status NOT IN ('done', 'archived') "
+        "ORDER BY l.parent_id",
+        (task_id,),
+    ).fetchall()
+    return [f"{row[0]} ({row[1]})" if row[1] else str(row[0]) for row in rows]
+
+
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    resolution: Optional[str] = None, cause: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3099,6 +3473,13 @@ def block_task(
     promote it into a context-free respawn. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any
     transition.
+
+    ``reason`` is the one-sentence cause and ``resolution`` the one-sentence
+    action that unblocks it (``cause`` is a ``kanban_block_cause.BLOCK_CAUSES``
+    enum value). All three are persisted on ``tasks`` and render as "Blocked
+    because" / "To unblock" — a card that states only a category ("Agent crash")
+    gives its reader nothing to act on. Legacy NULLs stay NULL: the renderer
+    classifies the stored failure instead of printing an empty row.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
@@ -3109,6 +3490,14 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    if cause is not None and cause not in BLOCK_CAUSES:
+        raise ValueError(f"block cause must be one of {sorted(BLOCK_CAUSES)} or None")
+    # A block with no stated resolution is the dead end this field exists to
+    # remove. Every writer funnels through here (CLI, dashboard drag, goal-loop
+    # callback, tool), so deriving the one-sentence action from the kind means no
+    # NEW card can render "To unblock: no resolution recorded" (legacy NULL rows
+    # are left alone and classified at render time).
+    resolution_derived = resolution is None
     with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
@@ -3125,16 +3514,22 @@ def block_task(
         if cur_row["status"] == "blocked":
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
+            if resolution_derived:
+                resolution = derived_resolution(kind, task_id=task_id)
             classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
+                "UPDATE tasks SET block_kind = ?, block_recurrences = 1, "
+                "block_cause = COALESCE(?, block_cause), "
+                "block_reason = COALESCE(?, block_reason), "
+                "block_resolution = COALESCE(?, block_resolution) "
                 "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
                 "AND current_run_id IS NULL",
-                (kind, task_id),
+                (kind, cause, reason, resolution, task_id),
             ).rowcount
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
+                "kind": kind, "reason": reason, "resolution": resolution, "cause": cause,
+                "classified_in_place": True,
             })
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
@@ -3147,9 +3542,13 @@ def block_task(
         if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
+        if resolution_derived:
+            resolution = derived_resolution(
+                kind, task_id=task_id, parents=_open_parent_names(conn, task_id))
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+            resolution=resolution, cause=cause,
         )
         if rekind_reason:
             payload["requested_kind"] = requested_kind
@@ -3160,11 +3559,14 @@ def block_task(
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
+                       block_cause   = ?,
+                       block_reason  = ?,
+                       block_resolution = ?,
                        {set_sql}
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """
-        params = (*params, task_id)
+        params = (cause, reason, resolution, *params, task_id)
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
@@ -3182,6 +3584,7 @@ def block_task(
 def _route_block(
     kind: Optional[str], reason: Optional[str], source_status: str, *,
     prev_kind: Optional[str], prev_recurrences: int,
+    resolution: Optional[str] = None, cause: Optional[str] = None,
 ) -> tuple[str, str, str, tuple, dict]:
     """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
 
@@ -3194,16 +3597,27 @@ def _route_block(
     returned the task to the pool), so a stored ``block_kind`` equal to the
     incoming one means blocked -> unblocked -> re-block for the same cause
     (un-typed None compares equal to a prior un-typed block). At
-    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
+    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human —
+    except for the ``HUMAN_BLOCK_KINDS``, which are already waiting on a human
+    and stay ``blocked`` so the decomposer can never pick them up.
     """
-    payload = {"reason": reason, "kind": kind, "source_status": source_status}
+    record = {"reason": reason, "resolution": resolution, "cause": cause}
+    payload = {**record, "kind": kind, "source_status": source_status}
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
     recurrences = prev_recurrences + 1 if prev_kind == kind else 1
     set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
-    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
+    payload = {**record, "kind": kind, "recurrences": recurrences, "source_status": source_status}
     if recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT
+        if kind in HUMAN_BLOCK_KINDS:
+            # The blocker is a person or a hard wall. Triaging it would hand a
+            # finished, human-owned decision to the decomposer, which fans it out
+            # and links the card under its own children — the exact freeze this
+            # guard exists to prevent. Park it where it already is and say the
+            # escalation out loud instead.
+            payload["escalated"] = True
+            return "blocked", "block_loop_detected", set_sql, (kind, recurrences), payload
         return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
     return "blocked", "blocked", set_sql, (kind, recurrences), payload
 
@@ -3352,9 +3766,437 @@ def request_review(
     return _ret(True)
 
 
+class MissingVerdictError(ValueError):
+    """``complete_task`` refused: this card lands through a release gate and no verdict
+    (and no release, refusal or override) is on it.
+
+    The complement of ``SignedOffCardError``. That fence sees a card that carries the
+    gate's ``signoff:`` marker and refuses the close; this one sees the reverse order —
+    the card closed with *nothing* on it, so the gate never had a verdict to release and
+    the work is stranded while the board reads ``done`` (five such cards on 2026-12-08).
+    ``complete_task`` refuses to require-one unless the card is gated, which is decided
+    from exactly two local facts: the gate itself has commented on the card (only the
+    gate writes that author), or the card declares a repo that a configured
+    ``release-gate.yaml`` serves. A ``ValueError`` so tool handlers treat it as
+    recoverable: nothing was mutated and the run stays open.
+    """
+
+    def __init__(self, task_id: str, *, repo: str = "", source: str = ""):
+        self.task_id = task_id
+        self.repo = repo
+        self.source = source
+        where = f"`{repo}`" if repo else "a repo served by a release gate"
+        super().__init__(
+            f"{task_id} lands through a release gate ({where}) and carries no recorded "
+            "verdict, so completing it strands the work — the gate only releases a card it "
+            "reviewed, and `done` cannot be reopened. Record the verdict first, in the gated "
+            f"repo: `python scripts/release.py {task_id} signoff --by reviewer --sha "
+            "<reviewed-sha>` — that writes the `signoff:` marker, leaves the card in `review`, "
+            "and the gate lands and closes it after Andrew releases it. A card that must not "
+            "land is closed with the gate's own refusal marker (`release-gate refused: …`), "
+            "and Andrew can override in writing (`approve` on the card). A repo with no "
+            "release gate is never fenced and still completes normally."
+        )
+
+
+RELEASE_GATE_AUTHOR = "release-gate"
+_SIGNOFF_MARKER_LIKE = "signoff:%"
+_RELEASE_MARKER_LIKE = "release:%"
+_SIGNOFF_PAYLOAD_RE = re.compile(r"^signoff:\s*(\{.*\})\s*$", re.DOTALL)
+
+
+def _gate_comment(conn: sqlite3.Connection, task_id: str, body_like: str):
+    """The newest comment on *task_id* written by the release gate itself."""
+    return conn.execute(
+        "SELECT body FROM task_comments WHERE task_id = ? AND author = ? "
+        "AND ltrim(body) LIKE ? ORDER BY id DESC LIMIT 1",
+        (task_id, RELEASE_GATE_AUTHOR, body_like),
+    ).fetchone()
+
+
+def awaiting_human_release(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """``None`` when *task_id* is ordinary work, else the reason it belongs to a human.
+
+    The decomposer asks this BEFORE spending an aux-LLM call, because a card that
+    is waiting on a person is not a decomposition candidate: fanning it out mints
+    children for work that is already done and then links the parent underneath
+    them, so the parent can never be promoted back to ``review`` (2026-12-09,
+    t_19e0f24f — five children, three redundant, the real card pushed to triage
+    where the release gate could not see it).
+
+    Two signatures, both cheap and both durable after the fact:
+
+    - ``block_kind`` in :data:`HUMAN_BLOCK_KINDS` — the worker parked it on a
+      decision (or a hard wall) rather than on missing work. Checked against the
+      stored column first, then the newest block event's payload so cards parked
+      before the typed column existed still match.
+    - the release gate signed the card off and has not released it — the gate
+      reads only ``review``, so nothing may move such a card sideways at all.
+    """
+    row = conn.execute(
+        "SELECT block_kind FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    kind = (_row_get(row, "block_kind") or "").strip().lower()
+    if not kind:
+        ev = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind IN ('blocked', 'block_loop_detected') ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        kind = str(_json_dict(_row_get(ev, "payload")).get("kind") or "").strip().lower()
+    if kind in HUMAN_BLOCK_KINDS:
+        resolution = conn.execute(
+            "SELECT block_resolution FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        asked = str(_row_get(resolution, "block_resolution") or "").strip()
+        return f"blocked on a human (kind={kind})" + (f": {asked[:200]}" if asked else "")
+    if _gate_comment(conn, task_id, _SIGNOFF_MARKER_LIKE) is not None and (
+        _gate_comment(conn, task_id, _RELEASE_MARKER_LIKE) is None
+    ):
+        return "signed off by the release gate and awaiting release"
+    return None
+
+
+def restore_human_blocked(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+) -> bool:
+    """``triage -> blocked`` for a card that reached triage while waiting on a human.
+
+    The loop breaker used to route ``needs_input``/``capability`` blocks to
+    ``triage``, which is the decomposer's inbox; :func:`decompose_task` refuses
+    those now, and this puts them back where a human looks for them. Scoped to
+    ``WHERE status = 'triage'`` so a concurrent move always wins. Returns whether
+    the row moved; the block record (``block_kind``/``reason``/``resolution``) is
+    left exactly as the worker wrote it.
+    """
+    now = int(time.time())
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'blocked' WHERE id = ? AND status = 'triage'",
+            (task_id,),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(conn, task_id, "status", {
+            "status": "blocked",
+            "restored_from": "triage",
+            "restored_at": now,
+            "reason": reason or "waiting on a human; triage is the decomposer's inbox",
+        })
+    return True
+
+
+def signed_off_completion_gate(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    force: bool = False,
+) -> None:
+    """Refuse to complete a card the release gate has signed off and not released.
+
+    Approving a gated card is the gate's ``signoff`` transition, and it leaves the
+    card in ``review`` on purpose: the gate releases only from that column, and
+    ``done`` cannot be reopened. The reviewer desk completed four such cards on
+    2026-12-08 instead, so `main` silently stayed put while the board read `done`
+    — written guidance had already failed three times, which is why this is a
+    kernel fence and not another paragraph of instructions. (The gate-side
+    recovery for cards already closed this way is a separate change, t_18e0e94f.)
+
+    Detection is the gate's own comment, which is what makes the gated-repo test
+    exact: ``SIGNOFF_PREFIX``/``GATE_AUTHOR`` are the gate's monopoly (``_trusted``
+    in ``scripts/release_gate/gate.py`` accepts no other author), so a card with a
+    trusted ``signoff:`` marker is a gated card, and an ungated card can never
+    match. A trusted ``release:`` marker means the gate has already pushed `main`
+    and is performing its own closing transition — that completion is allowed, and
+    refusing it would leave a released card stuck in ``review``.
+
+    ``force=True`` stays the operator override (``hermes kanban complete --force``);
+    the agent-facing ``kanban_complete`` tool exposes no such parameter, so the desk
+    cannot take it. The refusal is auditable: a ``completion_blocked_signed_off``
+    event lands before the raise and the card is otherwise untouched.
+    """
+    if force:
+        return
+    verdict = _gate_comment(conn, task_id, _SIGNOFF_MARKER_LIKE)
+    if verdict is None:
+        return
+    if _gate_comment(conn, task_id, _RELEASE_MARKER_LIKE) is not None:
+        return
+    by, sha = "", ""
+    match = _SIGNOFF_PAYLOAD_RE.match(str(_row_get(verdict, "body") or "").strip())
+    if match:
+        payload = _json_dict(match.group(1))
+        by = str(payload.get("by") or "")
+        sha = str(payload.get("sha") or "")
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "completion_blocked_signed_off",
+            {"by": by, "sha": sha},
+        )
+    raise SignedOffCardError(task_id, by=by, sha=sha)
+
+
+_REFUSAL_MARKER_LIKE = "release-gate refused%"
+_GATE_POLICY_REPO_RE = re.compile(r"^repo:\s*([^\s#]+)\s*$", re.MULTILINE)
+_DEFAULT_GATE_APPROVERS = ("andrew", "U0ANY8LJSPR")
+_OVERRIDE_WORDS = frozenset({"approve", "approved", "deploy", "override", "ship"})
+
+
+def _user_kanban_config(home) -> dict:
+    """The ``kanban:`` mapping as written in ``<home>/config.yaml`` — no defaults merged."""
+    try:
+        from hermes_cli.config_backend import read_config_doc_readonly
+
+        doc = read_config_doc_readonly(os.path.join(str(home), "config.yaml"))
+    except Exception:  # an unreadable config must not fence the board
+        return {}
+    section = doc.get("kanban") if isinstance(doc, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
+def _operator_home(home):
+    """``<root>/profiles/<name>`` -> ``<root>``; any other home is its own operator home."""
+    path = os.path.abspath(str(home))
+    if os.path.basename(os.path.dirname(path)).lower() == "profiles":
+        return os.path.dirname(os.path.dirname(path))
+    return path
+
+
+def _kanban_config() -> dict:
+    """The effective ``kanban:`` config for this home (defaults are applied by the caller).
+
+    A worker runs with its own home (``<root>/profiles/<name>``) and ``load_config`` reads
+    only that home's file, so a gate the operator registered once would otherwise be
+    invisible to every desk — the home where completions actually happen. So
+    ``release_gate_policies`` is inherited from the operator home unless the profile sets it
+    itself; an explicit ``[]`` therefore opts a profile out. This is the same inheritance
+    ``kanban.escalation_channels`` already uses for the same reason: one registry, several
+    homes.
+    """
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    own = _user_kanban_config(home)
+    if "release_gate_policies" in own:
+        return own
+    inherited = _user_kanban_config(_operator_home(home))
+    return {**inherited, **own} if inherited else own
+
+
+def release_gate_policies() -> list:
+    """Every release gate this host runs: ``[{"repo", "root", "policy"}]``.
+
+    The pointer list is config (``kanban.release_gate_policies``) and each entry names the
+    gated repo's own ``release-gate.yaml``. The repo a gate serves is therefore read from
+    the gate's policy file, never copied into Hermes config, where the two would drift.
+    The root is that file's directory — how ``scripts/release_gate/gate.py:repo_root``
+    resolves the checkout it releases. An entry that cannot be read is skipped: the pointer
+    is the switch, and a broken pointer must not fence cards on an ungated repo.
+    """
+    raw = _kanban_config().get("release_gate_policies") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    policies = []
+    for entry in raw:
+        path = str(entry or "").strip()
+        if not path:
+            continue
+        try:
+            with open(path, encoding="utf-8-sig") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        match = _GATE_POLICY_REPO_RE.search(text)
+        if not match:
+            continue
+        policies.append({
+            "repo": match.group(1),
+            "root": os.path.dirname(os.path.abspath(path)),
+            "policy": path,
+        })
+    return policies
+
+
+def _norm_repo(value) -> str:
+    """``agh3/agh3-ai-os`` out of a name, an https URL or a git@ remote."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = text.rstrip("/")
+    text = re.sub(r"\.git$", "", text)
+    text = re.sub(r"^git@[^:]+:", "", text)
+    text = re.sub(r"^[a-z]+://[^/]+/", "", text, flags=re.IGNORECASE)
+    return text.strip("/").lower()
+
+
+def _repo_matches(policy_repo: str, declared: str) -> bool:
+    """A card may name the repo fully (``agh3/agh3-ai-os``) or by its bare name."""
+    left, right = _norm_repo(policy_repo), _norm_repo(declared)
+    if not left or not right:
+        return False
+    return left == right or left.endswith("/" + right) or right.endswith("/" + left)
+
+
+def _declared_repo(conn: sqlite3.Connection, task_id: str) -> str:
+    """The repo the card declares for its work, from its newest run metadata.
+
+    ``repo``/``repository`` in review or completion metadata is how a card opts into the
+    gated path before any gate pass has seen it. It is a declaration, not a trust anchor:
+    it can only ever *add* fencing, never lift it.
+    """
+    rows = conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? AND metadata IS NOT NULL "
+        "ORDER BY id DESC LIMIT 3",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        meta = _json_dict(_row_get(row, "metadata"))
+        for key in ("repo", "repository"):
+            declared = _norm_repo(meta.get(key))
+            if declared:
+                return declared
+    return ""
+
+
+def _workspace_gate(conn: sqlite3.Connection, task_id: str, policies: list):
+    """The policy whose checkout holds this card's worktree, if any."""
+    if not policies:
+        return None
+    row = conn.execute(
+        "SELECT workspace_path FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    raw = str(_row_get(row, "workspace_path") or "").strip()
+    if not raw:
+        return None
+    path = os.path.normcase(os.path.abspath(raw))
+    for policy in policies:
+        root = os.path.normcase(os.path.abspath(policy["root"]))
+        if path == root or path.startswith(root + os.sep):
+            return policy
+    return None
+
+
+def _release_gate_evidence(conn: sqlite3.Connection, task_id: str, policies: list):
+    """Which release gate owns this card's landing path, or ``None``.
+
+    A card has no repo column, so the gated test is built from local facts only:
+    the gate's own comment (``release-gate`` is a monopoly author in
+    ``scripts/release_gate/gate.py:_trusted``, so *any* body under that author means the
+    gate serves this card's repo — this is the signal all five stranded cards carried),
+    then a repo the card declares, then a checkout the card's worktree lives in.
+    """
+    seen = conn.execute(
+        "SELECT 1 FROM task_comments WHERE task_id = ? AND author = ? LIMIT 1",
+        (task_id, RELEASE_GATE_AUTHOR),
+    ).fetchone()
+    if seen is not None:
+        declared = _declared_repo(conn, task_id)
+        repo = declared
+        for policy in policies:
+            if _repo_matches(policy["repo"], declared):
+                repo = policy["repo"]
+                break
+        return {"repo": repo, "source": "gate-comment"}
+    declared = _declared_repo(conn, task_id)
+    for policy in policies:
+        if _repo_matches(policy["repo"], declared):
+            return {"repo": policy["repo"], "source": "declared-repo"}
+    workspace = _workspace_gate(conn, task_id, policies)
+    if workspace is not None:
+        return {"repo": workspace["repo"], "source": "workspace"}
+    return None
+
+
+def _recorded_verdict(conn: sqlite3.Connection, task_id: str) -> bool:
+    """A trusted gate marker that settles the card: verdict, release, or a refusal."""
+    for pattern in (_SIGNOFF_MARKER_LIKE, _RELEASE_MARKER_LIKE, _REFUSAL_MARKER_LIKE):
+        if _gate_comment(conn, task_id, pattern) is not None:
+            return True
+    return False
+
+
+def _operator_override(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Andrew's own word, recorded on the card, that closes it without the gate.
+
+    The approvers are config (``kanban.release_gate_approvers``), defaulting to Andrew's
+    two identities — the same pair ``release-gate.yaml`` lists under ``approver.authors``.
+    An agent comment never counts, including a `release-gate:` notice (that author is
+    filtered out above) and any profile name (never in the list).
+    """
+    raw = _kanban_config().get("release_gate_approvers")
+    if raw is None:
+        raw = list(_DEFAULT_GATE_APPROVERS)
+    if isinstance(raw, str):
+        raw = [raw]
+    names = [str(name).strip().lower() for name in raw or [] if str(name).strip()]
+    if not names:
+        return False
+    placeholders = ",".join("?" for _ in names)
+    rows = conn.execute(
+        "SELECT author, body FROM task_comments WHERE task_id = ? "
+        f"AND lower(author) IN ({placeholders}) ORDER BY id DESC LIMIT 5",
+        (task_id, *names),
+    ).fetchall()
+    for row in rows:
+        body = str(_row_get(row, "body") or "").strip()
+        if not body:
+            continue
+        first = re.split(r"[\s,.:;!]+", body, maxsplit=1)[0].strip().lower()
+        if first in _OVERRIDE_WORDS:
+            return True
+    return False
+
+
+def verdict_required_completion_gate(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    force: bool = False,
+) -> None:
+    """Refuse to complete a gated card that carries no recorded verdict.
+
+    The other half of ``signed_off_completion_gate``. That fence stops the
+    "sign off, then complete" order; every strand on 2026-12-08 happened the other way
+    round — the card was completed with *nothing* on it, so the gate had no verdict to
+    release and the work sat on an unmerged branch while the board read ``done``
+    (t_33763a94, t_18e0e94f, t_bf2e02f9 and two more). A fence that only refuses a card
+    already holding a signoff cannot see that, so this one requires one instead.
+
+    A gated card completes only with a trusted gate marker that settles it — the
+    `signoff:` verdict, the `release:` marker the gate writes when it lands the work, or
+    the gate's own `release-gate refused:` refusal — or with Andrew's word on the card.
+    Everything else is refused before any write, so the card and its run stay open for
+    the correct transition; only the `completion_blocked_no_verdict` audit event lands.
+
+    ``force=True`` stays the operator's abandonment override and the agent-facing
+    ``kanban_complete`` tool passes no such flag. A repo with no gate produces no
+    evidence, so it is never fenced: ``hermes-agent`` and ``agent-dashboard`` still land
+    through ``push-approved``, which needs ``done``.
+    """
+    if force:
+        return
+    policies = release_gate_policies()
+    evidence = _release_gate_evidence(conn, task_id, policies)
+    if evidence is None:
+        return
+    if _recorded_verdict(conn, task_id):
+        return
+    if _operator_override(conn, task_id):
+        return
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "completion_blocked_no_verdict",
+            {"repo": evidence["repo"], "source": evidence["source"]},
+        )
+    raise MissingVerdictError(
+        task_id, repo=evidence["repo"], source=evidence["source"],
+    )
+
+
 def _prior_reviewer(conn: sqlite3.Connection, task_id: str):
     """Reviewer recorded by the latest ``changes_requested`` run's event.
-    ``None`` = first review (no such run); ``False`` = a run exists but its
     provenance is missing/malformed."""
     changes_run = conn.execute(
         "SELECT id FROM task_runs "

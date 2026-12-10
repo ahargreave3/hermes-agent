@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_block_cause as kbcause
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER, exit_single_query
@@ -33,7 +34,7 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
-def _dead_worker_with_log(conn, tid: str, pid: int, rc: int) -> None:
+def _dead_worker_with_log(conn, tid: str, pid: int, rc: int, said: str = "the model said something") -> None:
     """Claim ``tid`` for a worker that already exited ``rc`` and wrote its log — never reaped here."""
     host = kb._claimer_id().split(":", 1)[0]
     kb.claim_task(conn, tid, claimer=f"{host}:w{pid}")
@@ -45,7 +46,7 @@ def _dead_worker_with_log(conn, tid: str, pid: int, rc: int) -> None:
     log = kb.worker_log_path(tid)
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a", encoding="utf-8") as f:
-        f.write(f"the model said something\n\nResume this session with:\n  hermes --resume x\n\n{KANBAN_WORKER_EXIT_TRAILER}{rc}\n")
+        f.write(f"{said}\n\nResume this session with:\n  hermes --resume x\n\n{KANBAN_WORKER_EXIT_TRAILER}{rc}\n")
 
 
 @pytest.mark.parametrize(
@@ -101,6 +102,70 @@ def test_violation_budget_trip_holds_until_operator_unblock(kanban_home):
         assert kb.get_task(conn, tid).status == "ready"
         kb.recompute_ready(conn, failure_limit=10)
         assert kb.get_task(conn, tid).status == "ready"
+
+
+def test_clean_exit_without_a_verb_keeps_the_workers_work_on_the_card(kanban_home):
+    """A run that answers in prose instead of filing a terminal call is not discarded.
+
+    The work is usually done and only the closing call is missing (the tool guardrail halted a
+    turn whose ``kanban_complete`` kept being refused). The worker's last output must reach the
+    card — as a comment, and as the run summary every retry reads before starting over.
+    """
+    said = "shipped the limiter; 14/14 tests pass on 3.13, branch fix/limiter local only"
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="a")
+        _dead_worker_with_log(conn, tid, 70011, 0, said=said)
+
+        kbd.detect_crashed_workers(conn)
+
+        comments = kb.list_comments(conn, tid)
+        assert comments, "a clean exit must leave the worker's output on the card"
+        assert comments[-1].author == kbd._PROTOCOL_VIOLATION_AUTHOR
+        assert said in comments[-1].body
+        assert "Before redoing any of this work" in comments[-1].body
+
+        run = [r for r in kb.list_runs(conn, tid) if r.ended_at is not None][-1]
+        assert run.summary and said in run.summary
+        assert (run.metadata or {}).get("comment_id") == comments[-1].id
+
+        # "Verify what is already there" beats "start again": the retry worker sees both.
+        context = kb.build_worker_context(conn, tid)
+        assert said in context
+        assert "Prior attempts on this task" in context
+
+        # The bounded retry is unchanged: nothing is charged and the card is dispatchable.
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+
+
+def test_tripped_clean_exit_blocks_with_a_named_cause_and_the_quoted_output(kanban_home):
+    """Parking a card for a clean-exit streak names the protocol violation, not "unknown".
+
+    Every run of the streak left its own excerpt on the card, and the block record points the
+    reader at it instead of sending them to a log file.
+    """
+    said = "verdict APPROVED at 4f2a1c; both checks exit 0, nothing pushed"
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="loop", assignee="a")
+        for i in range(kbd._PROTOCOL_VIOLATION_FAILURE_LIMIT):
+            _dead_worker_with_log(conn, tid, 71010 + i, 0, said=said)
+            kbd.detect_crashed_workers(conn)
+            kb.recompute_ready(conn, failure_limit=10)
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "blocked"
+        assert task.block_cause == "protocol_violation"
+        assert "comment" in (task.block_reason or "")
+        view = kbcause.block_view(
+            task_id=tid, block_cause=task.block_cause,
+            block_reason=task.block_reason, block_resolution=task.block_resolution,
+        )
+        assert view.cause == "protocol_violation"
+        assert view.resolution and "verify" in view.resolution
+        assert sum(said in c.body for c in kb.list_comments(conn, tid)) == kbd._PROTOCOL_VIOLATION_FAILURE_LIMIT
 
 
 def test_plain_budget_trip_still_auto_recovers(kanban_home):

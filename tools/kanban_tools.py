@@ -24,9 +24,10 @@ from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
-    KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
-    KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
-    KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+    KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_ESCALATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
+    KANBAN_LINK_SCHEMA, KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA,
+    KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA,
+    KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +110,7 @@ def _check_kanban_orchestrator_mode() -> bool:
 # (heartbeat / attach / attach_url) do not terminate a run and are not gated.
 _RUN_LIFECYCLE_TOOLS = frozenset({
     "kanban_complete", "kanban_block", "kanban_schedule",
-    "kanban_request_review", "kanban_request_changes",
+    "kanban_request_review", "kanban_request_changes", "kanban_escalate",
 })
 
 class _Reject(Exception):
@@ -436,7 +437,8 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
 _TASK_FIELDS = tuple(
     "id title body assignee status tenant priority workspace_kind workspace_path created_by "
     "created_at started_at completed_at result current_run_id model_override "
-    "provider_override completion_contract last_failure_error".split())
+    "provider_override completion_contract last_failure_error "
+    "block_kind block_cause block_reason block_resolution".split())
 _TASK_SUMMARY_FIELDS = tuple(
     "id title assignee status priority tenant workspace_kind workspace_path project_id created_by "
     "created_at started_at completed_at current_run_id model_override provider_override".split())
@@ -464,6 +466,11 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 # --- Goal-mode judge gate ---
 
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
+
+# Kinds that park a card for a HUMAN: without a stated action the card is a dead
+# end, so ``resolution`` is mandatory. A dependency wait derives its resolution
+# from the parent card instead.
+_RESOLUTION_REQUIRED_KINDS = frozenset({"needs_input", "capability"})
 
 
 def _goal_judge_available() -> bool:
@@ -705,8 +712,16 @@ def _handle_show(args: dict, **kw) -> str:
         })
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
+        from hermes_cli import kanban_block_cause as kbc_block
+
+        events = kb.list_events(conn, tid)
         return json.dumps({
             "task": _fields(task, _TASK_FIELDS),
+            # "Blocked because" / "To unblock" — a blocked card read through this
+            # surface must answer the same two questions the CLI prints, without
+            # the reader opening a worker log.
+            "block_view": (kbc_block.block_view_dict(task, events, board=args.get("board"))
+                           if task and task.status == "blocked" else None),
             "parents": kb.parent_ids(conn, tid),
             # Non-terminal parents; on a running card this means the dependency
             # gate is not holding it and kanban_complete will refuse.
@@ -715,7 +730,7 @@ def _handle_show(args: dict, **kw) -> str:
             "children": kb.child_ids(conn, tid),
             "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
             # Capped; full log via CLI.
-            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
+            "events": [_fields(e, _EVENT_FIELDS) for e in events[-50:]],
             "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
             "worker_context": kb.build_worker_context(conn, tid)})
@@ -774,6 +789,26 @@ def _handle_complete(args: dict, **kw) -> str:
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
         task = kb.get_task(conn, tid)
         _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
+        # Verdict gate (t_f0d3d05e): on a review-lane run the completion IS the
+        # verdict that closes someone else's card, so a stub summary or missing
+        # verdict metadata is refused before anything is written. complete_task
+        # enforces the same rule; running it here is what gives the worker the
+        # actionable refusal text on the surface it actually calls.
+        try:
+            kb.review_verdict_gate(
+                conn, tid, summary=summary, metadata=metadata,
+                expected_run_id=_worker_run_id(tid))
+        except kb.ReviewVerdictError as verdict_err:
+            return tool_error("kanban_complete refused: " + str(verdict_err))
+        # Signed-off fence (t_ee8107b9): a card the release gate has already
+        # approved carries its `signoff:` comment and must stay in `review` — that
+        # is the only column the gate releases from. Kernel-enforced, not advice.
+        try:
+            kb.signed_off_completion_gate(conn, tid)
+        except kb.SignedOffCardError as signed_off_err:
+            return tool_error(
+                "kanban_complete refused: " + str(signed_off_err) +
+                " Hand it back with kanban_request_review instead.")
         try:
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
@@ -812,6 +847,23 @@ def _handle_complete(args: dict, **kw) -> str:
                 f"kanban_complete blocked: {empty_err}. Your task is still in-flight (no state "
                 f"change). Retry kanban_complete with a non-empty summary or result describing "
                 f"what was done.")
+        except kb.ReviewVerdictError as verdict_err:
+            # A review-lane run closes someone else's card: a stub summary or
+            # missing verdict metadata is a failed review, not a handoff. The
+            # gate runs before the write txn, so nothing changed and the run
+            # stays open for a corrected retry.
+            return tool_error(
+                "kanban_complete refused: " + str(verdict_err))
+        except kb.SignedOffCardError as signed_off_err:
+            return tool_error(
+                "kanban_complete refused: " + str(signed_off_err) +
+                " Hand it back with kanban_request_review instead.")
+        except kb.MissingVerdictError as no_verdict_err:
+            # The complement: a gated card with no verdict at all. The kernel gate
+            # already ran inside complete_task and left an audit event.
+            return tool_error(
+                "kanban_complete refused: " + str(no_verdict_err) +
+                " Nothing was changed; the card and its run are still open.")
         task = kb.get_task(conn, tid)
         if not ok:
             # complete_task reports every refusal as bare False; a reopened or
@@ -843,9 +895,14 @@ def _handle_block(args: dict, **kw) -> str:
     reason = _redact(
         _require_text(args, "reason", "reason is required — explain what input you need"))
     kind = args.get("kind")
+    resolution = args.get("resolution")
+    if resolution is not None:
+        resolution = _redact(str(resolution)).strip() or None
     with _board(args.get("board")) as (kb, conn):
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
+        _check(resolution is None or isinstance(resolution, str),
+               "resolution must be a string — one sentence naming the action that unblocks this card")
         # The goal loop treats ANY blocked status as terminal, so kanban_block
         # would be an escape hatch around the completion judge: goal_mode tasks
         # may only block on genuine external blockers.
@@ -862,10 +919,21 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        # needs_input / capability park a card for a HUMAN: without a stated
+        # action the card is a dead end ("no resolution recorded"), which is the
+        # complaint this field answers. A dependency wait derives its resolution
+        # from the parent card, so it is not required there.
+        _check(kind not in _RESOLUTION_REQUIRED_KINDS or resolution,
+               f"kanban_block with kind={kind!r} requires `resolution`: one sentence naming "
+               f"the exact action that unblocks this card and whose it is (e.g. 'Andrew "
+               f"approves the gateway restart, then unblock this card'). Deeper context "
+               f"belongs in kanban_comment.")
+        ok = kb.block_task(conn, tid, reason=reason, kind=kind, resolution=resolution,
+                           expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
-        landed_kind = kb.get_task(conn, tid).block_kind
-        extra: dict = {"block_kind": landed_kind}
+        landed = kb.get_task(conn, tid)
+        landed_kind = landed.block_kind
+        extra: dict = {"block_kind": landed_kind, "resolution": landed.block_resolution}
         if kind == "dependency" and landed_kind != kind:
             # block_task re-kinds a dependency wait that no open parent can satisfy.
             extra["requested_kind"] = kind
@@ -875,6 +943,49 @@ def _handle_block(args: dict, **kw) -> str:
                 "instead of parking in todo where the dispatcher would respawn it."
             )
         return _ok_landed(kb, conn, tid, "blocked", **extra)
+
+
+@_kanban_handler("kanban_escalate")
+def _handle_escalate(args: dict, **kw) -> str:
+    """Escalate the card to a human: notify their channel, park the card, stop."""
+    from hermes_cli import kanban_db_escalation as esc
+
+    tid = _worker_guard("kanban_escalate", args)
+    question = _redact(_require_text(
+        args, "question", "question is required — state the decision or answer that is pending"))
+    target = args.get("target")
+    _check(target is None or isinstance(target, str), "target must be a string")
+    with _board(args.get("board")) as (kb, conn):
+        try:
+            evidence = esc.escalate_task(
+                conn, tid, question=question, target=target,
+                expected_run_id=_worker_run_id(tid), board=args.get("board"),
+            )
+        except esc.EscalationUndeliverableError as undeliverable:
+            # The card is parked and recorded as undeliverable; nothing closed.
+            # Say so explicitly or the model treats the error as terminal and
+            # completes the card anyway.
+            return tool_error(
+                f"kanban_escalate FAILED to notify: {undeliverable.reason}. The card is "
+                f"parked blocked (needs_input) and marked 'escalation undeliverable'; "
+                f"kanban_complete will refuse to close it. Nothing was closed. Configure "
+                f"kanban.escalation_channels.{undeliverable.target or '<target>'} "
+                f"(platform + channel id) in config.yaml, install/enable a plugin that "
+                f"provides the kanban_task_escalated hook, then retry kanban_escalate."
+            )
+        except esc.EscalationError as exc:
+            raise _Reject(f"kanban_escalate refused: {exc}")
+        return _ok_landed(
+            kb, conn, tid, "blocked",
+            escalated_to=evidence.get("target"),
+            notification=evidence.get("notification"),
+            requester_notified=evidence.get("requester_notified"),
+            deduplicated=bool(evidence.get("deduplicated")),
+            note=(
+                "Escalation delivered and the card is parked blocked until a human answers. "
+                "Do not call kanban_complete on this card; end your run."
+            ),
+        )
 
 
 @_kanban_handler("kanban_schedule")
@@ -1145,6 +1256,13 @@ def _handle_create(args: dict, **kw) -> str:
     model_override, provider_override = args.get("model"), args.get("provider")
     _check(model_override or not provider_override, "'provider' requires 'model' to be set as well")
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
+    # A forced skill the assignee profile cannot load must be refused HERE, not discovered by a
+    # worker that then dies rc=1 with an empty log. Resolved with the same loader the worker runs
+    # (skill_view under the assignee's HERMES_HOME) — see hermes_cli.kanban_skill_validation.
+    if skills:
+        from hermes_cli import kanban_skill_validation as ksv
+        problem = ksv.check_card_skills(str(assignee), skills)
+        _check(problem is None, problem or "")
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
         from agent.subagents.background import _current_origin_session_id
@@ -1335,6 +1453,7 @@ _TOOLS = (
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),
     ("kanban_block", KANBAN_BLOCK_SCHEMA, _handle_block, "⏸"),
+    ("kanban_escalate", KANBAN_ESCALATE_SCHEMA, _handle_escalate, "🔺"),
     ("kanban_schedule", KANBAN_SCHEDULE_SCHEMA, _handle_schedule, "⏰"),
     ("kanban_request_review", KANBAN_REQUEST_REVIEW_SCHEMA, _handle_request_review, "👀"),
     ("kanban_request_changes", KANBAN_REQUEST_CHANGES_SCHEMA, _handle_request_changes, "↩"),

@@ -207,7 +207,7 @@ def _profile_author() -> str:
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
-    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
+    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block", "escalate",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -360,6 +360,15 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
+    # A forced skill the ASSIGNEE profile cannot load used to be accepted here and then killed the
+    # worker at run time with an empty log. Resolve it against that profile now, with the same
+    # loader the worker uses, and refuse instead of failing later (#kanban-create-skill-validation).
+    skills = [str(s).strip() for s in (getattr(args, "skills", None) or []) if str(s or "").strip()]
+    if skills:
+        from hermes_cli import kanban_skill_validation as ksv
+        problem = ksv.check_card_skills(args.assignee, skills)
+        if problem:
+            return _err(f"kanban: {problem}", 2)
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -368,7 +377,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
             parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
             idempotency_key=getattr(args, "idempotency_key", None),
-            max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
+            max_runtime_seconds=max_runtime, skills=skills or None,
             max_retries=max_retries, model_override=getattr(args, "model_override", None),
             provider_override=getattr(args, "provider_override", None),
             goal_mode=bool(getattr(args, "goal_mode", False)),
@@ -400,12 +409,19 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
     if not workers:
         return _err("kanban swarm: at least one --worker is required", 2)
     with kbc.connect_closing() as conn:
-        created = ks.create_swarm(
-            conn, goal=args.goal, workers=workers, verifier_assignee=args.verifier,
-            synthesizer_assignee=args.synthesizer, tenant=args.tenant,
-            created_by=args.created_by or _profile_author(), priority=args.priority,
-            idempotency_key=getattr(args, "idempotency_key", None),
-        )
+        try:
+            created = ks.create_swarm(
+                conn, goal=args.goal, workers=workers, verifier_assignee=args.verifier,
+                synthesizer_assignee=args.synthesizer, tenant=args.tenant,
+                verifier_skills=getattr(args, "verifier_skills", None),
+                synthesizer_skills=getattr(args, "synthesizer_skills", None),
+                created_by=args.created_by or _profile_author(), priority=args.priority,
+                idempotency_key=getattr(args, "idempotency_key", None),
+            )
+        except ks.SwarmSkillUnavailable as exc:
+            # Same shape as `kanban create`: skill named, profile named, per-profile hint. The
+            # whole swarm is refused, so the board is untouched.
+            return _err(f"kanban swarm: {exc}", 2)
     if getattr(args, "json", False):
         _print_json(created.as_dict())
     else:
@@ -471,6 +487,33 @@ def _print_section(title: str, lines) -> None:
         print(line)
 
 
+def _block_event_context(events) -> tuple[Optional[str], Optional[dict]]:
+    """``(last block reason, escalation evidence)`` for a card's events.
+
+    Legacy cards persisted no block record on ``tasks``: the reason lives on the
+    ``blocked``/``gave_up`` event and an escalation's question on ``escalated``.
+    Reading them is what lets a card parked before the record existed still render
+    "Blocked because" / "To unblock" instead of an empty row. The scan is shared
+    with the dashboard and the tool surface (``kanban_block_cause``) so three
+    surfaces cannot drift on what a blocked card says.
+    """
+    from hermes_cli import kanban_block_cause as kbc_block
+
+    return kbc_block.block_event_context(events)
+
+
+def _print_block_record(task, events, board: Optional[str] = None) -> None:
+    """The two lines a blocked card must answer: what stopped it, what unblocks it."""
+    from hermes_cli import kanban_block_cause as kbc_block
+
+    view = kbc_block.block_view_for_task(task, events, board=board)
+    print()
+    print(f"  Blocked because: {view.reason}")
+    print(f"  To unblock:      {view.resolution}")
+    if view.cause and view.cause != kbc_block.CAUSE_UNKNOWN:
+        print(f"  cause:           {view.cause}")
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     rsk, rc = _run_state_kwargs(args, "show")
     if rc:
@@ -526,6 +569,11 @@ def _cmd_show(args: argparse.Namespace) -> int:
         else:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
+
+    # A blocked card leads with what stopped it and what unblocks it, before the
+    # diagnostics/log detail: the reader's first question is "what do I do next".
+    if task.status == "blocked":
+        _print_block_record(task, events)
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
     from hermes_cli import kanban_diagnostics as kd
@@ -931,6 +979,24 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "
                                  f"describing what was done (an empty completion is not evidence).")
                 return False
+            except kb.ReviewVerdictError as verdict_err:
+                # A review-lane close is a verdict; nothing was mutated, so the
+                # card and its run are still open for a corrected retry.
+                fail_msg[tid] = (f"cannot complete {tid}: {verdict_err} Pass --summary "
+                                 f"(>=40 chars) and --metadata with verdict/approved, plus "
+                                 f"commit/branch when the card carries a diff.")
+                return False
+            except kb.SignedOffCardError as signed_off_err:
+                # The release gate owns this transition: it approved the card and
+                # releases it from `review`. --force is the operator's abandonment
+                # override and is honoured inside the gate.
+                fail_msg[tid] = f"cannot complete {tid}: {signed_off_err}"
+                return False
+            except kb.MissingVerdictError as no_verdict_err:
+                # The complement: a gated card with nothing on it. Nothing was
+                # mutated; the refusal names the signoff command that fixes it.
+                fail_msg[tid] = f"cannot complete {tid}: {no_verdict_err}"
+                return False
             if not done:
                 # complete_task returns bare False for a dependency refusal too;
                 # name the open parents instead of claiming the id is unknown.
@@ -982,6 +1048,16 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
 def _cmd_block(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     kind = getattr(args, "kind", None)
+    resolution = _stripped_or_none(getattr(args, "resolution", None))
+    # needs_input / capability park a card for a HUMAN: the resolution IS the card.
+    # Enforced here (operator-facing) and derived in ``block_task`` (every other
+    # writer: dashboard drag, goal-loop callbacks), so the "To unblock: no
+    # resolution recorded" dead end is unreachable from either side.
+    if kind in ("needs_input", "capability") and not resolution:
+        return _err(
+            f"kanban block --kind {kind} requires --resolution: one sentence naming the exact "
+            f"action that unblocks this card and whose it is, e.g. "
+            f"--resolution 'Andrew approves the gateway restart, then unblock this card'", 2)
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
@@ -999,11 +1075,45 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
                            else "orchestration attention needed")
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
+            unblock = landed.block_resolution if landed else resolution
+            if unblock:
+                return f"Blocked {tid}{suffix}\n  To unblock: {unblock}"
             return f"Blocked {tid}{suffix}"
 
         op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
+            conn, tid, reason=reason, kind=kind, resolution=resolution,
+            expected_run_id=_worker_run_id_for(tid)))
         return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
+
+
+def _cmd_escalate(args: argparse.Namespace) -> int:
+    """Escalate one task to a human: notify their channel and park the card."""
+    from hermes_cli import kanban_db_escalation as esc
+
+    tid = args.task_id
+    question = _joined_words(args.question)
+    if not question:
+        return _err("a question is required — state the decision or answer that is pending")
+    with kbc.connect_closing() as conn:
+        try:
+            evidence = esc.escalate_task(
+                conn, tid, question=question, target=getattr(args, "target", None),
+                expected_run_id=_worker_run_id_for(tid),
+            )
+        except esc.EscalationUndeliverableError as exc:
+            return _err(
+                f"escalation undeliverable: {exc.reason}. {tid} stays parked blocked and "
+                f"kanban_complete refuses to close it until a notification is delivered."
+            )
+        landed = kb.get_task(conn, tid)
+        channel = (evidence.get("notification") or {}).get("channel") or "notification"
+        requester = evidence.get("requester") or "requesting agent"
+        print(
+            f"Escalated {tid} to {evidence.get('target')} via {channel}; "
+            f"{landed.status if landed else 'blocked'} — awaiting answer "
+            f"({requester} notified on the card)"
+        )
+        return 0
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -1356,6 +1466,7 @@ _HANDLERS = {
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
+    "escalate": _cmd_escalate,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,

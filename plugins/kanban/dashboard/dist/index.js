@@ -3251,6 +3251,17 @@
           ),
           h("div", { className: "hermes-kanban-card-title" },
             t.title || tx(i18n, "untitled", "(untitled)")),
+          t.block_view
+            ? h("div", { className: "hermes-kanban-card-block" },
+                h("div", { className: "hermes-kanban-card-block-reason" },
+                  h("span", { className: "hermes-kanban-card-block-label" },
+                    `${tx(i18n, "blockedBecause", "Blocked because")}: `),
+                  t.block_view.reason),
+                h("div", { className: "hermes-kanban-card-block-resolution" },
+                  h("span", { className: "hermes-kanban-card-block-label" },
+                    `${tx(i18n, "toUnblock", "To unblock")}: `),
+                  t.block_view.resolution || tx(i18n, "noResolution", "no resolution recorded")))
+            : null,
           h("div", { className: "hermes-kanban-card-row hermes-kanban-card-meta" },
             t.assignee
               ? h("span", { className: "hermes-kanban-assignee",
@@ -3992,6 +4003,33 @@
     );
   }
 
+  // "Blocked because" / "To unblock" — the two lines a blocked card must answer,
+  // and the reason this card was filed. The record is rendered backend-side
+  // (`kanban_block_cause.block_view_dict`), so the dashboard cannot drift from
+  // what `hermes kanban show` prints; this component only lays it out.
+  function BlockedSection(props) {
+    const { t: i18n } = useI18n();
+    const view = props.view;
+    if (!view) return null;
+    const line = function (label, value, cls) {
+      return h("div", { className: cn("hermes-kanban-block-line", cls) },
+        h("span", { className: "hermes-kanban-block-label" }, `${label}:`),
+        h("span", { className: "hermes-kanban-block-value" }, value));
+    };
+    return h("div", { className: "hermes-kanban-section hermes-kanban-block-record" },
+      line(tx(i18n, "blockedBecause", "Blocked because"), view.reason,
+        "hermes-kanban-block-reason"),
+      line(tx(i18n, "toUnblock", "To unblock"),
+        view.resolution || tx(i18n, "noResolution", "no resolution recorded"),
+        "hermes-kanban-block-resolution"),
+      view.cause && view.cause !== "unknown"
+        ? h("div", { className: "hermes-kanban-block-cause" },
+            `${tx(i18n, "blockCause", "cause")}: `, h("code", null, view.cause),
+            view.recorded ? null : ` · ${tx(i18n, "blockDerived", "derived from the failure log")}`)
+        : null,
+    );
+  }
+
   function TaskDetail(props) {
     const { t: i18n } = useI18n();
     const t = props.data.task;
@@ -4046,6 +4084,7 @@
         onSpecify: props.onSpecify,
         onDecompose: props.onDecompose,
       }),
+      h(BlockedSection, { view: t.block_view }),
       h(DiagnosticsSection, {
         task: t,
         boardSlug: props.boardSlug,

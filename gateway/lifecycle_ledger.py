@@ -286,6 +286,27 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]
     return _unclean_exit_evidence(_read_json(get_lifecycle_sentinel_path(home)), home)
 
 
+def prior_exit_was_unclean(home: Optional[Path] = None) -> bool:
+    """True when the sentinel THIS life claimed says the previous life had no exit path.
+
+    ``record_startup`` carries that verdict onto the new claim (``prior_unclean_exit``, with
+    a watchdog exit's reason under ``prior_exit_reason``), so a boot pass can ask once
+    without re-running the detection. Read-only; never raises, and any doubt answers
+    ``False`` (the caller only spends a chat message on a certainty).
+    """
+    try:
+        sentinel = _read_json(get_lifecycle_sentinel_path(home)) or {}
+        if sentinel.get("prior_unclean_exit") is True:
+            return True
+        reason = sentinel.get("prior_exit_reason")
+        if isinstance(reason, str) and reason:
+            from gateway.status import is_watchdog_exit_reason
+            return bool(is_watchdog_exit_reason(reason))
+    except Exception:
+        logger.debug("Could not read the previous life's exit verdict", exc_info=True)
+    return False
+
+
 def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Path]) -> Optional[dict[str, Any]]:
     if not sentinel or sentinel.get("phase") != "running":
         return None
@@ -560,6 +581,39 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
         _write_sentinel(exited, home)
     except Exception:
         logger.debug("Failed to mark lifecycle sentinel exited", exc_info=True)
+
+
+def mark_planned_exit(pid: int, *, reason: str = "cli_planned_stop", home: Optional[Path] = None) -> bool:
+    """Record ANOTHER process's life as a planned, clean exit; True when the sentinel was rewritten.
+
+    ``hermes gateway stop`` drains through the planned-stop marker, then hard-kills whatever is
+    still running at the end of its grace period. That kill means ``mark_exited`` never runs in
+    the dying process, so the sentinel stays ``phase=running`` and the next boot calls a
+    deliberate stop an unclean death — which is exactly the flag the crash notice keys off.
+    The CLI is the only caller: it knows the kill was its own.
+
+    Only a sentinel that names ``pid`` AND whose owner is provably gone is rewritten, so a
+    recycled PID can never vouch for a different life and a gateway that survived the kill is
+    never declared dead. Idempotent, never raises.
+    """
+    try:
+        sentinel = _read_json(get_lifecycle_sentinel_path(home))
+        if not sentinel or sentinel.get("phase") != "running" or sentinel.get("pid") != pid:
+            return False
+        if _pid_is_sentinel_owner(sentinel.get("pid"), sentinel.get("start_time"), sentinel.get("create_time")):
+            return False  # still alive: the kill did not land, so this life has not exited
+        exited: dict[str, Any] = {"phase": "exited", "pid": pid, "exit_code": 0, "exit_reason": reason,
+                                  "exited_at": _now_iso(), "stopped_by": "cli"}
+        for key in ("start_time", "create_time"):
+            if sentinel.get(key) is not None:
+                exited[key] = sentinel[key]
+        _write_sentinel(exited, home)
+    except Exception:
+        logger.debug("Failed to record a planned exit for pid %s", pid, exc_info=True)
+        return False
+    _append_exit_diag({"ts": _now_iso(), "tag": "gateway.planned_exit_recorded_externally",
+                       "pid": os.getpid(), "prior_pid": pid, "reason": reason}, home)
+    return True
 
 
 def read_prior_exit_label(profile_home: Path) -> str:

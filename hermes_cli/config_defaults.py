@@ -1884,6 +1884,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Max triage tasks decomposed per tick, bounding the aux-LLM burst from a bulk load. Excess
         # defers to the next tick.
         "auto_decompose_per_tick": 3,
+        # Before minting a child, check the board: no child may duplicate a card that is already
+        # open or was done in the last week (near-verbatim title, or the decomposer's own
+        # `supersedes` answer). False restores the old mint-blindly behaviour.
+        "decompose_dedupe": True,
         # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
         # ready on the next tick; a still-running local worker is terminated first. 0 = off.
         "dispatch_stale_timeout_seconds": 14400,
@@ -1895,6 +1899,29 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
+        # Where a human escalation is delivered (`kanban_escalate` / `hermes kanban escalate`).
+        # Maps a human (lower-case name, e.g. "andrew") or a profile name (e.g. "corvix") to the
+        # chat channel the kanban_task_escalated hook posts to. A bare string is a Slack channel
+        # id; a mapping may set "platform" (default "slack") and "channel". A target with no entry
+        # makes the escalation UNDELIVERABLE: the card is parked blocked, the failure is recorded
+        # on the card, and kanban_complete refuses to close it. Profile homes that define no
+        # routes inherit the root home's map.
+        "escalation_channels": {},
+        # Human used when kanban_escalate omits `target`. "" = the only configured route, else the
+        # call fails with "escalation needs a target".
+        "default_escalation_target": "",
+        # Paths to the `release-gate.yaml` of every repo whose landing path is a release
+        # gate (`scripts/release.py`). Each file's own `repo:` line is read, so the gate's
+        # policy stays the single source of truth for which repos are gated. A card on a
+        # gated repo cannot be completed without a recorded verdict (`signoff:`), the gate's
+        # own `release:`/`release-gate refused:` marker, or Andrew's written override —
+        # `complete_task` refuses it in the kernel rather than trusting a paragraph. Empty =
+        # no repo is gated: every card completes as before, which is what `hermes-agent` and
+        # `agent-dashboard` need because they land through `push-approved` (needs `done`).
+        "release_gate_policies": [],
+        # Comment authors whose written word overrides the gated-completion fence. Andrew's
+        # own identities only: an agent profile name here would let a desk override itself.
+        "release_gate_approvers": ["andrew", "U0ANY8LJSPR"],
     },
     # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.

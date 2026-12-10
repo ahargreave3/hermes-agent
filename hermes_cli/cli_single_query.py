@@ -100,7 +100,13 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
 
     def _block(reason: str) -> None:
         with _kbc.connect_closing() as c:
-            _kb.block_task(c, task_id, reason=reason, expected_run_id=worker_run_id)
+            _kb.block_task(
+                c, task_id, reason=reason, expected_run_id=worker_run_id,
+                # State the action here so an exhausted goal loop parks a card that
+                # says what to do, not "To unblock: no resolution recorded".
+                resolution=(
+                    "a human reviews the goal-loop verdict above and either finishes this card "
+                    f"by hand or raises its turn budget, then runs `hermes kanban unblock {task_id}`"))
 
     _run_loop(
         task_id=task_id, goal_text=goal_text, run_turn=run_turn or _quiet_turn,

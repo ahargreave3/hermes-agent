@@ -54,7 +54,10 @@ KANBAN_SHOW_SCHEMA = _schema(
         "It also carries the title and recent events. Use this to (re)orient yourself before "
         "starting work, especially on retries. The response includes a "
         "pre-formatted ``worker_context`` string suitable for inclusion "
-        "verbatim in your reasoning. Outside a dispatcher-spawned worker "
+        "verbatim in your reasoning. A blocked card also carries ``block_cause``, "
+        "``block_reason``, ``block_resolution`` and a rendered ``block_view`` "
+        "(what stopped it / the action that unblocks it) — never re-derive those "
+        "from the failure text. Outside a dispatcher-spawned worker "
         "there is no default task: a bare call returns a pointer to "
         "``kanban_list`` instead of task state."
     ),
@@ -115,12 +118,22 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "Run History on the dashboard and in downstream "
                 "workers' context."
         )),
-        "metadata": _prop("object", (
+        "metadata": {
+            "type": "object",
+            "description": (
                 "Free-form dict of structured facts about this "
                 "attempt — {\"changed_files\": [...], \"tests_run\": 12, "
                 "\"findings\": [...]}. Surfaced to downstream "
                 "workers alongside ``summary``."
-        )),
+            ),
+            # A free-form dict must say it is open. Without this key the
+            # served schema is an object with no declared properties, and a
+            # strict tool-call decoder (OpenRouter/Wafer on deepseek-v4.1)
+            # reads that as CLOSED and collapses the dict to {} before the
+            # handler sees it (card t_15737623: every reviewer verdict arrived
+            # as metadata={}). Same declaration as kanban_request_review.
+            "additionalProperties": True,
+        },
         "result": _prop("string", (
                 "Short result log line (legacy field, maps to "
                 "task.result). Use ``summary`` instead when "
@@ -185,9 +198,16 @@ KANBAN_BLOCK_SCHEMA = _schema(
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
         "reason": _prop("string", (
-                "What you need answered or what stopped you, in one or "
-                "two sentences. Don't paste the whole conversation; the "
-                "human has the board and can ask follow-ups via comments."
+                "One sentence: what stopped the work. Don't paste the whole "
+                "conversation; the human has the board and can ask follow-ups via "
+                "comments. Deeper context belongs in a kanban_comment."
+        )),
+        "resolution": _prop("string", (
+                "One sentence: the EXACT action that unblocks this card, and whose "
+                "it is (e.g. 'Andrew approves the restart, then unblock this card'). "
+                "Rendered as 'To unblock' under the reason. Required for "
+                "'needs_input' and 'capability' — a card nobody can action is the bug "
+                "this field exists to prevent."
         )),
         "kind": {
             "type": "string",
@@ -202,6 +222,36 @@ KANBAN_BLOCK_SCHEMA = _schema(
     },
     ["reason"],
 )
+
+KANBAN_ESCALATE_SCHEMA = _schema(
+    "kanban_escalate",
+    (
+        "Escalate this card to a human. Posts the pending question to the target "
+        "human's chat channel, leaves an answer-pending notice on the card for the "
+        "requesting agent, and parks the card blocked (needs_input) so it cannot "
+        "silently close. Use this instead of writing 'escalated to <name>' in a "
+        "completion summary — prose escalations notify nobody. If the target has no "
+        "notification channel configured, or nothing delivers the notification, the "
+        "call fails loudly, the card stays open marked 'escalation undeliverable', "
+        "and kanban_complete refuses to close it until the escalation is delivered. "
+        "This ends your current run: after a successful escalation, stop working."
+    ),
+    {
+        "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "question": _prop("string", (
+            "The decision, approval, or answer that is pending, in one or two "
+            "sentences. Don't paste the whole conversation; the human has the card "
+            "and can ask follow-ups there."
+        )),
+        "target": _prop("string", (
+            "Who to escalate to: a name with a configured route in "
+            "kanban.escalation_channels (e.g. 'andrew'). Omit to use "
+            "kanban.default_escalation_target."
+        )),
+    },
+    ["question"],
+)
+
 
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",

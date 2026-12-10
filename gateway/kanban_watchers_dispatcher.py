@@ -387,6 +387,21 @@ class _KanbanDispatcher:
             logger.exception("kanban auto-decompose: decompose_task crashed on %s", tid)
             return 0
         if not outcome.ok:
+            if getattr(outcome, "restore_blocked", False):
+                # Triaged while waiting on a human (legacy route, or moved by hand).
+                # Park it back where the human looks for it — triage is the
+                # decomposer's inbox, and leaving it there is how it got lost.
+                from hermes_cli import kanban_db as _kb
+                try:
+                    with _kbc().connect() as conn:
+                        moved = _kb.restore_human_blocked(conn, tid, reason=outcome.reason)
+                except Exception:
+                    logger.exception("kanban auto-decompose: could not restore %s to blocked", tid)
+                    return 0
+                if moved:
+                    logger.info("kanban auto-decompose [%s]: %s → blocked (waiting on a human: %s)",
+                                slug, tid, outcome.reason)
+                return 0
             # Common no-op reasons (no aux client) must not spam logs every tick.
             logger.debug("kanban auto-decompose [%s]: %s skipped: %s", slug, tid, outcome.reason)
             return 0
@@ -394,6 +409,13 @@ class _KanbanDispatcher:
             logger.info("kanban auto-decompose [%s]: %s → %d children", slug, tid, len(outcome.child_ids))
         else:
             logger.info("kanban auto-decompose [%s]: %s → single task (no fanout)", slug, tid)
+        skipped = getattr(outcome, "skipped_duplicates", None) or []
+        if skipped:
+            logger.info(
+                "kanban auto-decompose [%s]: %s skipped %d duplicate candidate(s): %s",
+                slug, tid, len(skipped),
+                "; ".join(f"{s['title'][:60]} ~ {s['duplicate_of']}" for s in skipped),
+            )
         return 1
 
 
@@ -424,20 +446,47 @@ def _default_profile_secret_scope():
         reset_secret_scope(token)
 
 
+def _tick_counts(res: Any) -> dict[str, int]:
+    """The counts one tick line reports, from a real ``DispatchResult``."""
+    def count(name: str) -> int:
+        value = getattr(res, name, 0)
+        if isinstance(value, int):
+            return value  # ``reclaimed`` / ``promoted`` are plain counts
+        return len(value or [])
+
+    return {
+        "spawned": count("spawned"),
+        "reclaimed": count("reclaimed"),
+        "crashed": count("crashed"),
+        # A gateway restart books here, never in ``crashed``: one line tells the operator
+        # whether the HOST went away or the card broke.
+        "interrupted": count("interrupted"),
+        "timed_out": count("timed_out"),
+        "promoted": count("promoted"),
+        "auto_blocked": count("auto_blocked"),
+    }
+
+
 def _log_spawn_results(results: Optional[list]) -> bool:
-    """Log per-board spawn summaries; returns whether any board spawned."""
+    """Log per-board tick summaries; returns whether any board spawned.
+
+    A tick that only reclaimed, interrupted or parked work still gets its line: the restart
+    that cut a card short must be visible without opening the board, and an idle tick stays
+    silent. The return value stays "did anything spawn" — the health watchdog reads it.
+    """
     any_spawned = False
     for slug, res in (results or []):
-        if res is not None and getattr(res, "spawned", None):
+        if res is None:
+            continue
+        counts = _tick_counts(res)
+        if counts["spawned"]:
             any_spawned = True
-            # Quiet by default: an idle gateway stays silent.
-            logger.info(
-                "kanban dispatcher [%s]: spawned=%d reclaimed=%d "
-                "crashed=%d timed_out=%d promoted=%d auto_blocked=%d",
-                slug, len(res.spawned), res.reclaimed,
-                len(res.crashed) if hasattr(res.crashed, "__len__") else 0,
-                len(res.timed_out) if hasattr(res.timed_out, "__len__") else 0,
-                res.promoted,
-                len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
-            )
+        if not any(counts.values()):
+            continue
+        logger.info(
+            "kanban dispatcher [%(slug)s]: spawned=%(spawned)d reclaimed=%(reclaimed)d "
+            "crashed=%(crashed)d interrupted=%(interrupted)d timed_out=%(timed_out)d "
+            "promoted=%(promoted)d auto_blocked=%(auto_blocked)d",
+            {**counts, "slug": slug},
+        )
     return any_spawned

@@ -70,7 +70,8 @@ class Attempt:
 
 class TwoRoleModel:
     """Scripted vendor: implementer attempts 1..``rate_limited_attempts`` get HTTP 429, later ones
-    hand off with ``kanban_request_review``; a reviewer approves with ``kanban_complete``. Every
+    hand off with ``kanban_request_review``; this board has no release gate, so its scripted reviewer
+    closes the card with ``kanban_complete``. Every
     request is attributed to the worker PROCESS that sent it: the driver opens a window per tick and
     waits for that tick's worker to exit before the next one, so in-process retries of one worker
     are billed to that worker, not mistaken for a new attempt."""

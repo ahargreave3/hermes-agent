@@ -205,20 +205,23 @@ def test_a_crash_whose_output_quotes_protocol_violation_is_not_one(board):
 
 # --- A2: an elapsed claim lock is never "still running" after one tick ---------------------
 
-@pytest.mark.parametrize("shape, error", [
-    (dict(record_worker_pid=False, owner=False), "stale_lock="),
-    (dict(record_worker_pid=False, owner=True), "owner admission settled interrupted"),
-    (dict(owner=False), "stale_lock="),
-    (dict(owner=True, worker_lost="managed_worker_failed"), "managed worker lost: managed_worker_failed"),
+@pytest.mark.parametrize("shape, error, outcome, failures", [
+    (dict(record_worker_pid=False, owner=False), "stale_lock=", "reclaimed", 1),
+    # A restart-settled admission with no lost managed worker: the HOST ended it, so the run
+    # books ``interrupted`` and the card is charged nothing.
+    (dict(record_worker_pid=False, owner=True), "owner admission settled interrupted", "interrupted", 0),
+    (dict(owner=False), "stale_lock=", "reclaimed", 1),
+    (dict(owner=True, worker_lost="managed_worker_failed"),
+     "managed worker lost: managed_worker_failed", "reclaimed", 1),
 ], ids=["no-pid", "no-pid-receipt", "dead-pid", "dead-pid-lost"])
-def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, error):
+def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, error, outcome, failures):
     run_id = board.running("t_lapsed", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None, **shape)
     board.tick(failure_limit=2)
     row, run = board.state("t_lapsed"), board.run(run_id)
     assert row["status"] == "ready"
-    assert run["outcome"] == "reclaimed"
+    assert run["outcome"] == outcome
     assert error in run["error"]
-    assert row["consecutive_failures"] == 1
+    assert row["consecutive_failures"] == failures
 
 
 def test_a_settled_receipt_with_a_live_gateway_owner_no_longer_holds_the_claim(board):

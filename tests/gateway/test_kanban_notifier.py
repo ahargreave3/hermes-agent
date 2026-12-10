@@ -166,7 +166,7 @@ def test_active_named_profile_subscription_is_delivered(tmp_path, monkeypatch):
     assert len(adapter.sent) == 1
     message = adapter.sent[0]["text"]
     assert tid in message
-    assert "blocked" in message
+    assert "blocked" in message.lower()  # outcome line starts capitalised: "Blocked: …"
 
 
 def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
@@ -639,6 +639,10 @@ class _StubEvent:
 
 class _StubNotif:
     head = "H123"
+    task_id = "t_stub"
+    board_slug = "default"
+    title = "stub card"
+    card_link = "https://agentos.agh.agh3.com/kanban?task=t_stub&board=default"
 
 
 def _fmt_block_loop(payload):
@@ -674,6 +678,24 @@ def test_block_loop_owner_input_keeps_decision_wording():
     assert "needs a human decision" in msg
     assert "for orchestration attention" not in msg
     assert "Which API key should this use?" in msg
+
+
+def test_block_loop_escalated_human_kind_does_not_claim_a_triage_move():
+    """A `needs_input`/`capability` loop now stays in `blocked` (triage is the
+    decomposer's inbox), so the ping must say escalated rather than claim it was
+    routed to a column the card never entered."""
+    payload = {
+        "reason": "Andrew's approval word",
+        "kind": "needs_input",
+        "recurrences": 2,
+        "limit": kb.BLOCK_RECURRENCE_LIMIT,
+        "escalated": True,
+    }
+    msg = _fmt_block_loop(payload)
+    assert "Stays BLOCKED" in msg
+    assert "TRIAGE" not in msg
+    assert "needs a human decision" in msg
+    assert "Andrew's approval word" in msg
 
 
 # ---------------------------------------------------------------------------
@@ -796,3 +818,27 @@ def test_review_requested_does_not_wake_a_notify_only_subscription(
     assert adapter.handled == [], (
         "notify-only subscriptions must not be woken by a review handoff"
     )
+
+
+# ---------------------------------------------------------------------------
+# t_722fb907 — a delivered chat ping identifies the card: id, title, and a
+# clickable AgentOS link on the card's own (resolved) board.
+# ---------------------------------------------------------------------------
+
+
+def test_completed_ping_carries_title_and_card_link(tmp_path, monkeypatch):
+    db_path = tmp_path / "card-link.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription(summary="Tightened the retry loop")
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(adapter.sent) == 1
+    text = adapter.sent[0]["text"]
+    assert tid in text
+    assert "notify once" in text, f"ping lost the card title: {text!r}"
+    assert "Result: Tightened the retry loop" in text
+    assert f"Card: https://agentos.agh.agh3.com/kanban?task={tid}&board=default" in text, text
+    assert len(text) <= 400
