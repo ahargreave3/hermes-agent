@@ -11,6 +11,7 @@ import pytest
 
 from hermes_cli import gateway_windows
 from hermes_cli.gateway_runtime_service_identity import _vbs_identity
+from hermes_cli.gateway_windows import launchers
 from hermes_cli.gateway_windows_store import AliasUnavailable
 from tests.hermes_cli.gateway_windows_store.packaged import (
     PER_PACKAGE,
@@ -83,11 +84,11 @@ def test_an_ordinary_install_renders_the_same_bytes(tmp_path, monkeypatch, profi
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
     monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\Sam\AppData\Local")
-    monkeypatch.setattr(gateway_windows, "project_root_str", lambda: rf"{_WORK}\hermes-agent")
-    monkeypatch.setattr(gateway_windows, "_resolve_detached_python", lambda python: (python, _VENV, []))
-    monkeypatch.setattr(gateway_windows, "_preserve_hermes_home_path", lambda path: str(path))
+    monkeypatch.setattr(launchers, "project_root_str", lambda: rf"{_WORK}\hermes-agent")
+    monkeypatch.setattr(launchers, "_resolve_detached_python", lambda python: (python, _VENV, []))
+    monkeypatch.setattr(launchers, "_preserve_hermes_home_path", lambda path: str(path))
     if path_rules is not None:
-        monkeypatch.setattr(gateway_windows, "Path", path_rules)
+        monkeypatch.setattr(launchers, "Path", path_rules)
     assert (gateway_windows._build_gateway_cmd_script(_PYTHON, _WORK, _WORK, profile),
             gateway_windows._build_gateway_vbs_script(_PYTHON, _WORK, _WORK, profile)) == _native(*_GOLDEN[profile])
 
@@ -104,8 +105,11 @@ def _native(cmd, vbs):
 @pytest.fixture
 def windows(store, monkeypatch):
     calls = []
-    monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
-    monkeypatch.setattr(gateway_windows, "get_task_name", lambda: "Hermes_Gateway")
+    # The launcher renderers resolve these in the ``launchers`` leaf; the lifecycle resolves them
+    # in the facade. Patch both, so this fixture keeps pinning the whole install path.
+    for module in (gateway_windows, launchers):
+        monkeypatch.setattr(module, "_assert_windows", lambda: None)
+        monkeypatch.setattr(module, "get_task_name", lambda: "Hermes_Gateway")
     monkeypatch.setattr(gateway_windows, "_exec_schtasks", lambda args, **_k: calls.append(args) or (1, "", "not found"))
     monkeypatch.setattr(gateway_windows, "_start_or_report_running", lambda *a: calls.append(["start"]))
     monkeypatch.setenv("APPDATA", str(store.home / "AppData"))
