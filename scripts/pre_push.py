@@ -2,13 +2,14 @@
 """Fast changed-files-only pre-push check: ruff, oxlint, tsrs, and diff/path-scoped guards.
 
 Runs only the checks relevant to files changed in the pushed range (destination remote SHA when
-available from git hook stdin, else merge-base with ``origin/main``), executing Python and
+available from git hook stdin, else the merge-base with the clone's landing base —
+``hermes.landingBase`` in git config, else ``origin/main``), executing Python and
 TypeScript lanes in parallel so clean-HEAD pushes stay fast while catching broken diffs before CI.
 Dirty or non-HEAD pushes materialize an isolated snapshot and run both the pushed commit's
 ``scripts/check`` and the same workspace JS/TS lint + typecheck lane.
 
 Usage:
-    python scripts/pre_push.py                  # diff merge-base(origin/main, HEAD)..HEAD
+    python scripts/pre_push.py                  # diff merge-base(landing base, HEAD)..HEAD
     python scripts/pre_push.py --from-stdin     # read git pre-push refs from stdin (hook mode)
     python scripts/pre_push.py --base origin/main --head HEAD
     python scripts/pre_push.py --dry-run        # print planned checks without running
@@ -178,15 +179,19 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
     return proc.returncode == 0
 
 
-def _try_default_base(repo: Path, tip: str) -> str | None:
-    """Merge-base with ``origin/main`` (or ``main`` when distinct from ``tip``)."""
-    mb = gitio.git(repo, "merge-base", tip, "origin/main", check=False).strip()
-    if mb:
-        return mb
-    mb = gitio.git(repo, "merge-base", tip, "main", check=False).strip()
-    if mb and mb != tip:
-        return mb
-    return None
+def _try_default_base(repo: Path, tip: str) -> gitio.Base | None:
+    """The clone's landing base, or None when none applies (`at_tip=False`: a base that is ``tip``
+    judges nothing, so the caller falls through to the pushed commit's parent).
+
+    The chain — ``hermes.landingBase``, then ``origin/main``, then ``main`` — lives in the ratchet's
+    gitio so a push is judged against the same tree as ``scripts/check --only health``.
+    """
+    return gitio.resolve_default_base(repo, tip, at_tip=False)
+
+
+def _print_base(repo: Path, base: str, tip: str) -> None:
+    """Name the tree the push is judged against: a wrong base is otherwise invisible in the hook."""
+    print(f"pre-push: base {gitio.base_label(gitio.describe_base(repo, base, tip))}")
 
 
 def _resolve_push_base(
@@ -205,13 +210,13 @@ def _resolve_push_base(
                 return remote_commit
             mb = gitio.git(repo, "merge-base", local_sha, remote_commit, check=False).strip() or None
             default = _try_default_base(repo, local_sha)
-            if default and default != local_sha and (not mb or _is_ancestor(repo, mb, default)):
-                return default
+            if default and default.sha != local_sha and (not mb or _is_ancestor(repo, mb, default.sha)):
+                return default.sha
             if mb and mb != local_sha:
                 return mb
     default = _try_default_base(repo, local_sha)
     if default:
-        return default
+        return default.sha
     parent = gitio.commit_or_none(repo, f"{local_sha}^1")
     return parent or _EMPTY_TREE
 
@@ -920,6 +925,8 @@ def _run_from_git_stdin(repo: Path, *, base_override: str | None = None, dry_run
         if probe.returncode != 0:
             continue
         base = _resolve_push_base(repo, base_override, local_sha, remote_sha)
+        if base != _EMPTY_TREE and base != local_sha:
+            _print_base(repo, base, local_sha)
         if base == local_sha:
             continue
         if local_sha == head_sha:
@@ -937,7 +944,9 @@ def _run_from_git_stdin(repo: Path, *, base_override: str | None = None, dry_run
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=REPO)
-    parser.add_argument("--base", default=None, help="base revision (default: merge-base with origin/main)")
+    parser.add_argument("--base", default=None,
+                        help="base revision (default: the landing base's merge-base,"
+                             " `hermes.landingBase` in git config, else origin/main)")
     parser.add_argument("--head", default="HEAD", help="head revision (default: HEAD)")
     parser.add_argument("--files", nargs="*", default=None, help="explicit repo-relative files instead of git diff")
     parser.add_argument("--from-stdin", action="store_true", help="read git pre-push ref lines from stdin")
@@ -955,6 +964,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_from_git_stdin(repo, base_override=args.base, dry_run=args.dry_run)
         head = gitio.resolve_rev(repo, args.head)
         base = _resolve_push_base(repo, args.base, head, None)
+        if base != _EMPTY_TREE:
+            _print_base(repo, base, head)
         head_sha = gitio.commit_or_none(repo, "HEAD")
         if args.files is not None:
             if head != head_sha:

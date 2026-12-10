@@ -20,7 +20,7 @@ bytes to the pack and is never judged. Paths listed in
 ``.github/blob-size-allowlist.txt`` (exact paths, one per line) are exempt; that file is
 CODEOWNERS-reviewed, so every exception gets a core review.
 
-    python scripts/ci/check_blob_size.py                    # working tree vs merge-base with origin/main
+    python scripts/ci/check_blob_size.py                    # working tree vs merge-base with the landing base
     python scripts/ci/check_blob_size.py --base HEAD^1      # CI: the PR merge commit vs main
     python scripts/ci/check_blob_size.py --base A --head B  # any two revisions
 
@@ -73,16 +73,33 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
     return proc.stdout
 
 
+def _code_health_gitio():
+    """The one base resolver: ``scripts/code_health/gitio.py``, imported from the clone's root.
+
+    Imported lazily so this standalone check still loads in a tree that does not ship the ratchet.
+    """
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.code_health import gitio
+
+    return gitio
+
+
 def default_base(repo: Path, head: str | None) -> str:
-    """Merge-base of the judged commit (HEAD for a tree or the working tree) with origin/main."""
+    """Merge-base of the judged commit (HEAD for a tree or the working tree) with the clone's
+    landing base (``hermes.landingBase`` in git config), else ``origin/main``, else ``main``.
+
+    The chain lives in the ratchet's gitio so this check and ``scripts/check --only health`` can
+    never disagree about what "the base" is.
+    """
     tip = "HEAD"
     if head and _git(repo, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}", check=False).strip():
         tip = head
-    for ref in ("origin/main", "main"):
-        out = _git(repo, "merge-base", tip, ref, check=False).strip()
-        if out:
-            return out
-    raise GitError("no merge-base with origin/main or main; pass --base")
+    try:
+        return _code_health_gitio().default_base(repo, tip)
+    except RuntimeError as exc:  # no merge-base is a usage error here, not a finding
+        raise GitError(str(exc)) from exc
 
 
 def _parse_raw(out: str) -> list[Change]:
@@ -245,7 +262,8 @@ def summary_table(offenders: list[Offender], limit: int) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--base", help="base revision (default: merge-base with origin/main)")
+    parser.add_argument("--base", help="base revision (default: merge-base with the landing base,"
+                                       " `hermes.landingBase` in git config, else origin/main)")
     parser.add_argument("--head", help="head revision or tree (default: the working tree)")
     parser.add_argument("--limit", type=int, default=MAX_BYTES, help=f"bytes (default {MAX_BYTES})")
     parser.add_argument("--repo", type=Path, default=Path.cwd())

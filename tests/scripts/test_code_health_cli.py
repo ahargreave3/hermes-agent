@@ -22,7 +22,7 @@ import pytest
 
 from hermes_agent.compat.paths import current_path
 from scripts import check_config_yaml_readers, check_config_yaml_writers
-from scripts.code_health import cli
+from scripts.code_health import cli, gitio
 from scripts.code_health.config import ENFORCEMENT
 
 REPO = Path(__file__).resolve().parents[2]
@@ -653,3 +653,88 @@ def test_sequential_guard_runner_enforces_timeout_and_restores_gc(tmp_path, monk
         assert gc.isenabled() == gc_before
     finally:
         release.set()
+
+
+# --- the local default base: `hermes.landingBase`, and a refusal to judge nothing -------------
+
+
+def _commit_all(repo: Path, files: Mapping[str, str | None], message: str = "step") -> str:
+    _write(repo, files)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _landing_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    """`origin/main` (the read-only upstream mirror), `fork/main` one commit later, a feature tip.
+
+    This is the estate's shape: the branch work lands on is not `origin/main`, so a local run that
+    judges `origin/main`'s merge-base holds estate code to upstream's caps.
+    """
+    repo = _init(tmp_path / "repo")
+    (repo / "scripts/ci").mkdir(parents=True)
+    shutil.copy2(REPO / "scripts/ci/profile_scope_patterns.json", repo / "scripts/ci/")
+    upstream = _commit_all(repo, {"pkg/a.py": "def a():\n    return 1\n"}, "upstream")
+    _git(repo, "update-ref", "refs/remotes/origin/main", upstream)
+    landed = _commit_all(repo, {"pkg/b.py": "def b():\n    return 2\n"}, "landed")
+    _git(repo, "update-ref", "refs/remotes/fork/main", landed)
+    _git(repo, "checkout", "-q", "-b", "feature")
+    _commit_all(repo, {"pkg/c.py": "def c():\n    return 3\n"}, "feature")
+    return repo, upstream, landed
+
+
+def test_the_landing_base_key_names_the_branch_a_local_run_judges(tmp_path):
+    repo, _upstream, landed = _landing_repo(tmp_path)
+    _git(repo, "config", "hermes.landingBase", "fork/main")
+    assert gitio.resolve_default_base(repo, "HEAD") == gitio.Base("fork/main", landed)
+    assert gitio.default_base(repo, "HEAD") == landed
+
+
+def test_without_the_key_a_local_run_still_judges_origin_main(tmp_path):
+    repo, upstream, _landed = _landing_repo(tmp_path)
+    assert gitio.resolve_default_base(repo, "HEAD") == gitio.Base("origin/main", upstream)
+
+
+def test_a_landing_base_naming_a_ref_this_clone_lacks_falls_back(tmp_path):
+    """Documented behaviour: a stale key (the landing branch was never fetched) is ignored."""
+    repo, upstream, _landed = _landing_repo(tmp_path)
+    _git(repo, "config", "hermes.landingBase", "fork/never-fetched")
+    assert gitio.resolve_default_base(repo, "HEAD") == gitio.Base("origin/main", upstream)
+
+
+def test_a_base_at_the_tip_is_skipped_when_the_caller_needs_a_change(tmp_path):
+    """Pushing the landing branch's own tip must still judge something, not report a clean no-op."""
+    repo, upstream, landed = _landing_repo(tmp_path)
+    tip = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "config", "hermes.landingBase", "feature")  # the branch under test is the landing one
+    assert gitio.resolve_default_base(repo, "HEAD") == gitio.Base("feature", tip)
+    assert gitio.resolve_default_base(repo, "HEAD", at_tip=False) == gitio.Base("origin/main", upstream)
+    assert landed != upstream
+
+
+def test_a_local_run_states_the_ref_it_judged_against(tmp_path, monkeypatch, capsys):
+    repo, _upstream, landed = _landing_repo(tmp_path)
+    _git(repo, "config", "hermes.landingBase", "fork/main")
+    monkeypatch.chdir(repo)
+    code = cli.main([])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert f"vs fork/main ({landed[:12]})" in out
+
+
+def test_a_base_that_resolves_to_the_tip_is_refused(tmp_path, monkeypatch, capsys):
+    """A green run must never be a zero-diff run: the landing branch's own tip judges nothing."""
+    repo, _upstream, _landed = _landing_repo(tmp_path)
+    _git(repo, "config", "hermes.landingBase", "feature")  # the branch under test is the landing one
+    monkeypatch.chdir(repo)
+    assert cli.main([]) == 2
+    err = capsys.readouterr().err
+    assert "feature" in err and "resolves to the tip; nothing would be judged" in err
+
+
+def test_an_explicit_base_at_the_tip_is_refused(tmp_path, monkeypatch, capsys):
+    repo, _upstream, _landed = _landing_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert cli.main(["--base", "HEAD"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("code health:") and "nothing would be judged" in err
