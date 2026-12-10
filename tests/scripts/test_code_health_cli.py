@@ -732,6 +732,18 @@ def test_a_base_that_resolves_to_the_tip_is_refused(tmp_path, monkeypatch, capsy
     assert "feature" in err and "resolves to the tip; nothing would be judged" in err
 
 
+def test_an_explicit_base_is_still_honoured(tmp_path, monkeypatch, capsys):
+    """The escape hatch: `--base <ref>` judges that ref's tip, whatever the landing key says."""
+    repo, upstream, landed = _landing_repo(tmp_path)
+    _git(repo, "config", "hermes.landingBase", "fork/main")
+    monkeypatch.chdir(repo)
+    code = cli.main(["--base", "origin/main"])
+    out = capsys.readouterr().out
+    assert f"vs origin/main ({upstream[:12]})" in out
+    assert code == 0, out  # pkg/c.py alone against the upstream tip: nothing to flag
+    assert landed != upstream
+
+
 def test_an_explicit_base_at_the_tip_is_refused(tmp_path, monkeypatch, capsys):
     repo, _upstream, _landed = _landing_repo(tmp_path)
     monkeypatch.chdir(repo)
