@@ -23,8 +23,13 @@ from hermes_cli import kanban_diagnostics as kd
 
 
 @pytest.fixture
-def conn(tmp_path: Path):
+def conn(tmp_path: Path, monkeypatch):
+    """An isolated board. The commit-readability fence is stubbed: this file tests
+    review *routing*, and its fixtures stamp synthetic shas that are not commits
+    anywhere. Real-repo coverage of that fence lives in
+    ``test_kanban_commit_readable_gate.py``."""
     db = kbc.connect(tmp_path / "kanban.db")
+    monkeypatch.setattr(kb, "commit_readable_handoff_gate", lambda *a, **k: None)
     try:
         yield db
     finally:

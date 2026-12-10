@@ -997,6 +997,11 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 # mutated; the refusal names the signoff command that fixes it.
                 fail_msg[tid] = f"cannot complete {tid}: {no_verdict_err}"
                 return False
+            except kb.UnreadableCommitError as commit_err:
+                # The named commit is in no checkout/remote a later run can read.
+                # Nothing was mutated; the refusal names the sha and the remotes tried.
+                fail_msg[tid] = f"cannot complete {tid}: {commit_err}"
+                return False
             if not done:
                 # complete_task returns bare False for a dependency refusal too;
                 # name the open parents instead of claiming the id is unknown.
@@ -1163,9 +1168,16 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
             "Provide acceptance evidence matching the task.")
         if gate_err:
             return _err(gate_err)
-        ok, reason = kb.request_review(
-            conn, tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
-            expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)), with_reason=True)
+        try:
+            ok, reason = kb.request_review(
+                conn, tid, summary=summary, metadata=metadata,
+                reviewer=getattr(args, "reviewer", None),
+                expected_run_id=_worker_run_id_for(tid),
+                force=bool(getattr(args, "force", False)), with_reason=True)
+        except kb.UnreadableCommitError as commit_err:
+            # The named commit is in no checkout/remote a later run can read; the
+            # handoff is refused with the sha and the remotes it tried.
+            return _err(f"cannot request review for {tid}: {commit_err}")
         if not ok:
             return _err(f"cannot request review for {tid}: {reason or 'not running/ready?'}")
         persisted_run = kb.latest_run(conn, tid)

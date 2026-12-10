@@ -22,7 +22,14 @@ GOOD_SUMMARY = "reviewed the diff and reran the gates: 25 passed, sha matches th
 
 @pytest.fixture
 def board(tmp_path, monkeypatch):
-    """Isolated HERMES_HOME with an empty kanban DB and no worker identity."""
+    """Isolated HERMES_HOME with an empty kanban DB and no worker identity.
+
+    ``commit_readable_handoff_gate`` is stubbed here on purpose: this file tests
+    the *verdict shape* fence and its fixtures stamp synthetic 40-hex shas that
+    are deliberately not commits anywhere. Whether a named commit is obtainable
+    at all is a separate fence, covered end-to-end against real repositories in
+    ``test_kanban_commit_readable_gate.py``.
+    """
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -35,6 +42,7 @@ def board(tmp_path, monkeypatch):
     from hermes_cli import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
+    monkeypatch.setattr(kb, "commit_readable_handoff_gate", lambda *a, **k: None)
     conn = kbc.connect()
     try:
         yield conn

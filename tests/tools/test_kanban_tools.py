@@ -198,12 +198,18 @@ def test_complete_happy_path(worker_env):
         conn.close()
 
 
-def test_complete_metadata_survives_the_handler(worker_env):
-    """Probe the card asks for: a non-empty metadata dict must reach the run row."""
+def test_complete_metadata_survives_the_handler(worker_env, monkeypatch):
+    """Probe the card asks for: a non-empty metadata dict must reach the run row.
+
+    The commit-readability fence is stubbed: this probe hands over a synthetic
+    sha to prove the handler does not collapse metadata, and the fence is covered
+    against real repositories in ``test_kanban_commit_readable_gate.py``.
+    """
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     from tools import kanban_tools as kt
 
+    monkeypatch.setattr(kb, "commit_readable_handoff_gate", lambda *a, **k: None)
     out = json.loads(kt._handle_complete({
         "summary": "probe: metadata must survive the tool call",
         "metadata": {"probe": 1, "tests_run": 14, "commit": "0123456789abcdef0123456789abcdef01234567"},

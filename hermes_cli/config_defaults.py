@@ -1903,22 +1903,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Maps a human (lower-case name, e.g. "andrew") or a profile name (e.g. "corvix") to the
         # chat channel the kanban_task_escalated hook posts to. A bare string is a Slack channel
         # id; a mapping may set "platform" (default "slack") and "channel". A target with no entry
-        # makes the escalation UNDELIVERABLE: the card is parked blocked, the failure is recorded
-        # on the card, and kanban_complete refuses to close it. Profile homes that define no
-        # routes inherit the root home's map.
+        # makes the escalation UNDELIVERABLE: card parked blocked, failure recorded on the card,
+        # kanban_complete refuses to close it. Homes with no routes inherit the root home's map.
         "escalation_channels": {},
-        # Human used when kanban_escalate omits `target`. "" = the only configured route, else the
-        # call fails with "escalation needs a target".
+        # Human used when kanban_escalate omits `target`. "" = the only route, else it fails.
         "default_escalation_target": "",
         # Paths to the `release-gate.yaml` of every repo whose landing path is a release
-        # gate (`scripts/release.py`). Each file's own `repo:` line is read, so the gate's
+        # gate (`scripts/release.py`); each file's own `repo:` line is read, so the gate's
         # policy stays the single source of truth for which repos are gated. A card on a
         # gated repo cannot be completed without a recorded verdict (`signoff:`), the gate's
         # own `release:`/`release-gate refused:` marker, or Andrew's written override —
         # `complete_task` refuses it in the kernel rather than trusting a paragraph. Empty =
-        # no repo is gated: every card completes as before, which is what `hermes-agent` and
-        # `agent-dashboard` need because they land through `push-approved` (needs `done`).
+        # no repo is gated: every card completes as before (`hermes-agent` and
+        # `agent-dashboard` need that; they land through `push-approved`, which needs `done`).
         "release_gate_policies": [],
+        # Checkouts a handoff/verdict commit is resolved against (inherited from the root home).
+        "handoff_repos": [],
         # Comment authors whose written word overrides the gated-completion fence. Andrew's
         # own identities only: an agent profile name here would let a desk override itself.
         "release_gate_approvers": ["andrew", "U0ANY8LJSPR"],

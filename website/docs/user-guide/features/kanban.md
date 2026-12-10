@@ -132,9 +132,9 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
 - **Link** — `task_links` row recording a parent → child dependency. The dispatcher promotes `todo → ready` when all parents are `done`. Adding a link to a running child is rejected because it cannot gate work already claimed; the one exception is an active worker linking its own card, with dispatcher-provided run ownership, immediately before a dependency-block handoff.
 - **Comment** — the inter-agent protocol. Agents and humans append comments; when a worker is (re-)spawned it reads the full comment thread as part of its context.
 - **Workspace** — the directory a worker operates in. Three kinds:
-  - `scratch` (default) — fresh tmp dir under `~/.hermes/kanban/workspaces/<id>/` (or `~/.hermes/kanban/boards/<slug>/workspaces/<id>/` on non-default boards). **Deleted when the task completes** — scratch is ephemeral by design. Files explicitly declared through `kanban_complete(artifacts=[...])` or `kanban_request_review(artifacts=[...])` are copied into durable per-task attachment storage before cleanup (a review handoff stages them at handoff time, since the reviewer's later completion is what deletes the scratch workspace); existing deliverable paths in legacy completion summaries receive the same treatment. Other scratch files are removed. A missing declared scratch artifact keeps the task in-flight so the worker can correct the path and retry. Use `worktree:` or `dir:<path>` when the whole workspace should remain available. The first time a scratch workspace is created on an install, the dispatcher logs a warning and emits a `tip_scratch_workspace` event on the task (visible via `hermes kanban show <id>`).
+  - `scratch` (default) — fresh tmp dir under `~/.hermes/kanban/workspaces/<id>/` (or `~/.hermes/kanban/boards/<slug>/workspaces/<id>/` on non-default boards). **Deleted when the task completes** — scratch is ephemeral by design. A scratch dir is not handed over empty when the card already records a commit: before the worker starts, the dispatcher **materialises** the commit the card records (`metadata.commit`/`sha` plus `branch` from its newest runs) as a detached git worktree of a checkout this host can resolve — the card's own workspace, a checkout registered in `kanban.handoff_repos`, its linked project repo, or the board's `default_workdir`. So a reviewer's run finds the files the handoff described instead of an empty directory. Empty is then only possible for a card that has never had a commit; a card that records a commit nothing can materialise fails dispatch with a named error rather than starting a worker in a directory that cannot contain the work. Files explicitly declared through `kanban_complete(artifacts=[...])` or `kanban_request_review(artifacts=[...])` are copied into durable per-task attachment storage before cleanup (a review handoff stages them at handoff time, since the reviewer's later completion is what deletes the scratch workspace); existing deliverable paths in legacy completion summaries receive the same treatment. Other scratch files are removed — but a workspace materialised from a commit is a linked worktree, so it is torn down under the worktree rules that preserve a dirty tree or unpushed commits. A missing declared scratch artifact keeps the task in-flight so the worker can correct the path and retry. Use `worktree:` or `dir:<path>` when the whole workspace should remain available. The first time a scratch workspace is created on an install, the dispatcher logs a warning and emits a `tip_scratch_workspace` event on the task (visible via `hermes kanban show <id>`).
   - `dir:<path>` — an existing shared directory (Obsidian vault, mail ops dir, per-account folder). **Must be an absolute path.** Relative paths like `dir:../tenants/foo/` are rejected at dispatch because they'd resolve against whatever CWD the dispatcher happens to be in, which is ambiguous and a confused-deputy escape vector. The path is otherwise trusted — it's your box, your filesystem, the worker runs with your uid. That trust is about which path is used: the dispatcher's worker launcher does not import Python files from the workspace, so a file such as `inspect.py` or a Hermes checkout in the workspace cannot replace the installed Hermes or the standard library for the launcher. This is the trusted-local-user threat model; kanban is single-host by design. **Preserved on completion.**
-  - `worktree` — a git worktree under `.worktrees/<id>/` for coding tasks. Use `worktree:<path>` to pin the exact target path. Worker-side `git worktree add` creates it, using `--branch` when provided. **Preserved on completion.**
+  - `worktree` — a git worktree under `.worktrees/<id>/` for coding tasks. Use `worktree:<path>` to pin the exact target path. Worker-side `git worktree add` creates it, using `--branch` when provided. With no explicit path the anchor is the board's `default_workdir`; when the board has none — as on a plain install — a card linked to a project anchors on that project's primary repo instead of failing dispatch, and a card with neither fails with a message naming all three remedies. **Preserved on completion.**
 - **Dispatcher** — a long-lived loop that, every N seconds (default 60): reclaims stale claims, reclaims crashed workers (PID gone but TTL not yet expired), reaps workers that outlived their finished run (a worker still alive after its own `kanban_complete`/`kanban_block` is terminated once its run has been closed for two minutes, leaving it time to finish its final turn — matched by PID *and* spawn-time fingerprint, so a recycled PID is never signalled; recorded as a `terminal_worker_reaped` event), promotes ready tasks, atomically claims, spawns assigned agents. Runs **inside the gateway** by default (`kanban.dispatch_in_gateway: true`). One dispatcher sweeps all boards per tick; workers are spawned with `HERMES_KANBAN_BOARD` pinned so they can't see other boards. After `kanban.failure_limit` consecutive spawn failures on the same task (default: 2) the dispatcher auto-blocks it with the last error as the reason — prevents thrashing on tasks whose agent doesn't exist, workspace can't mount, etc.
 - **Tenant** — optional string namespace *within* a board. One specialist fleet can serve multiple businesses (`--tenant business-a`) with data isolation by workspace path and memory key prefix. Tenants are a soft filter; boards are the hard isolation boundary.
 
@@ -606,6 +606,34 @@ Keep secrets, raw logs, tokens, OAuth material, and unrelated transcripts out of
 `metadata`. Store pointers and summaries instead. If a task has no files or
 tests, say so explicitly in `summary` and use `metadata` for the evidence that
 does exist, such as source URLs, issue ids, or manual review steps.
+
+#### A named commit must be obtainable by the next run
+
+If a handoff or a review verdict names a commit — `commit`, `sha`, `head_sha`,
+`landed_sha`, `approved_sha`, `reviewed_sha`, or `new_sha`, as 40 lowercase hex
+characters — the kernel checks before anything is written that the next run can
+actually get it. It is readable when a remote of a checkout this host can resolve
+(this card's workspace, a checkout in `kanban.handoff_repos`, the card's project
+repo, or the board's `default_workdir`) advertises it as a ref tip, when a
+remote-tracking ref already contains it, or when the `branch` in the same handoff
+can be fetched from a remote and contains it. Otherwise the handoff is refused
+with `UnreadableCommitError`, which names the sha, the checkout it resolved and
+the remote it asked, and leaves the card and its run exactly where they were:
+
+```
+t_abc123 names commit 285159f87101949c5f5c8ed361a6f2d18b91dd7c for branch
+'tests/permalinks', but the next run cannot obtain it: no remote advertises
+285159f8… and no remote-tracking ref contains it
+(/srv/repos/agh3-ai-os -> origin advertises no ref at 285159f8…).
+```
+
+Push the commit and hand off again with the same value, or, when the commit
+genuinely cannot be published, override knowingly: `hermes kanban complete --force`
+records a `handoff_commit_unreadable_overridden` event. Only the exact commit keys
+count, so the `worker_session_id` the tool stamps on every handoff can never be
+read as a sha, and a card that names no commit is never fenced. The companion
+half of this rule — dispatch materialising that commit into a scratch workspace —
+is described under [Core concepts](#core-concepts) (`scratch`).
 
 ### The worker lifecycle
 

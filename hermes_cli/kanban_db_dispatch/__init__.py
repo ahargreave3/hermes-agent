@@ -2235,6 +2235,12 @@ def _dispatch_lane_task(
             workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
         else:
             workspace = _kbw.resolve_workspace(claimed, board=board)
+            if claimed.workspace_kind in (None, "", "scratch"):
+                # Materialise the commit the card records instead of handing the
+                # next run an empty directory: t_28f572f8 spent a full review
+                # round proving its scratch workspace was empty while the handoff
+                # named a commit (see kanban_db_workspace.seed_scratch_workspace).
+                _kbw.seed_scratch_workspace(conn, claimed, workspace, board=board)
     except Exception as exc:
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",

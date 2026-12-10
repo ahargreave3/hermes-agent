@@ -388,6 +388,23 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             _try_cleanup_parent_workspaces(conn, task_id)
             return
         wp = Path(path)
+        if wp.is_dir() and _is_linked_worktree_checkout(wp):
+            # A scratch workspace seeded from the card's commit
+            # (:func:`seed_scratch_workspace`) is a linked worktree of an anchor
+            # checkout, so it is removed under the worktree rules — which preserve
+            # a dirty tree or unpushed commits — instead of rmtree'ing a checkout
+            # that may hold the only copy of a worker's work.
+            _cleanup_worker_tmux(conn, task_id)
+            if not _defer_shared_worktree_cleanup(conn, task_id, path):
+                _cleanup_worktree_workspace(task_id, path, row["branch_name"])
+            if wp.is_dir():
+                _kb._log.warning(
+                    "Preserving seeded scratch workspace for task %s at %s: "
+                    "worktree teardown would have discarded live work",
+                    task_id, wp,
+                )
+            _try_cleanup_parent_workspaces(conn, task_id)
+            return
         if wp.is_dir():
             # Containment guard: a board's ``default_workdir`` can pair
             # ``workspace_kind='scratch'`` with a user path pointing at a real
@@ -716,11 +733,20 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         board_slug = board if board else _kb.get_current_board()
         board_default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
         if not board_default:
+            # No board anchor: a card linked to a project gets a worktree of that
+            # project's primary repo rather than dying at dispatch. Boards on this
+            # host carry no ``default_workdir``, which is exactly why workers
+            # reached for ``scratch`` (and then handed a reviewer an empty dir).
+            project_repo = _kb._project_repo_path(getattr(task, "project_id", ""))
+            project_root = _git_toplevel(project_repo) if project_repo is not None else None
+            if project_root is not None:
+                return _anchored_worktree(project_root, task.id, branch_name)
             raise ValueError(
                 f"task {task.id} has workspace_kind=worktree but no workspace_path, "
-                f"and board {board_slug!r} has no default_workdir set. Set a board "
-                "default workdir (a git repo) or create the task with "
-                "--workspace worktree:<absolute-repo-path>."
+                f"board {board_slug!r} has no default_workdir set, and the task is "
+                "not linked to a project whose primary repo could anchor it. Set a "
+                "board default workdir (a git repo), link the task to a project, or "
+                "create the task with --workspace worktree:<absolute-repo-path>."
             )
         anchor = Path(board_default).expanduser()
         if not anchor.is_absolute():
@@ -775,6 +801,165 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         )
     _ensure_git_worktree(repo_root, requested, branch_name)
     return requested, branch_name
+
+
+# ---------------------------------------------------------------------------
+# Scratch seeding: a scratch workspace that carries the card's work forward
+# ---------------------------------------------------------------------------
+#
+# A scratch workspace is recreated per run, so a reviewer's run used to start in
+# an empty directory while the handoff described a commit (t_28f572f8 spent a
+# whole review round proving that, and t_aeebb446 handed over a sha no checkout
+# had at all). Dispatch therefore *materialises* the card's recorded commit —
+# a detached worktree of the card's repo at that sha — instead of handing out an
+# empty directory. Empty is then only possible for a card that never had a
+# commit. The companion fence on the other side of the handoff is
+# ``kanban_db.commit_readable_handoff_gate``, which refuses to record a commit no
+# later run can obtain.
+
+_SEED_FETCH_TIMEOUT = 120
+
+
+def _preferred_remote(repo_root: Path) -> str:
+    """``origin`` when the checkout has it, else the first remote, else ``""``."""
+    out = _kb._git_out(repo_root, "remote")
+    names = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    if not names:
+        return ""
+    return "origin" if "origin" in names else min(names)
+
+
+def _fetch_branch(repo_root: Path, remote: str, branch: str) -> bool:
+    """Fetch *branch* into ``refs/remotes/<remote>/<branch>``; ``True`` on success."""
+    if not remote or not branch:
+        return False
+    return _kb._git_net_out(
+        repo_root, "fetch", "--quiet", "--no-tags", remote,
+        f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}",
+        timeout=_SEED_FETCH_TIMEOUT,
+    ) is not None
+
+
+def _seed_ref(repo_root: Path, sha: str, branch: str) -> Optional[str]:
+    """A commit-ish in *repo_root* that materialises the card's recorded work.
+
+    The recorded sha wins (that is the exact tree the handoff described). A
+    branch is used only when the card records no sha, or as the way to obtain a
+    sha the checkout has not fetched yet. Fetching here is what keeps the check
+    honest across clones: a commit that is pushed but not yet fetched is made
+    readable rather than refused.
+    """
+    remote = _preferred_remote(repo_root)
+    if sha:
+        if not _kb._git_ok(repo_root, "cat-file", "-e", f"{sha}^{{commit}}"):
+            _fetch_branch(repo_root, remote, branch)
+            if not _kb._git_ok(repo_root, "cat-file", "-e", f"{sha}^{{commit}}") and remote:
+                _kb._git_net_out(
+                    repo_root, "fetch", "--quiet", remote, sha, timeout=_SEED_FETCH_TIMEOUT,
+                )
+        return sha if _kb._git_ok(repo_root, "cat-file", "-e", f"{sha}^{{commit}}") else None
+    if branch:
+        refs = [f"refs/heads/{branch}"]
+        out = _kb._git_out(repo_root, "remote")
+        for name in (out or "").splitlines():
+            name = name.strip()
+            if name:
+                refs.append(f"refs/remotes/{name}/{branch}")
+        for ref in refs:
+            if _kb._git_ok(repo_root, "rev-parse", "--verify", "--quiet", ref):
+                return ref
+        if _fetch_branch(repo_root, remote, branch):
+            ref = f"refs/remotes/{remote}/{branch}"
+            if _kb._git_ok(repo_root, "rev-parse", "--verify", "--quiet", ref):
+                return ref
+    return None
+
+
+def _add_detached_worktree(repo_root: Path, target: Path, ref: str) -> bool:
+    """Materialise *target* as a detached linked worktree of *repo_root* at *ref*.
+
+    Detached on purpose: the card's branch may already be checked out in the
+    anchor, and a worker that wants to continue on it can ``git switch -C`` its
+    own branch. Objects are shared through the worktree link, so this costs a
+    checkout rather than a clone of a multi-gigabyte repo.
+    """
+    try:
+        if target.exists():
+            if not target.is_dir() or any(target.iterdir()):
+                return False
+            target.rmdir()  # git creates it itself; an empty dir makes `add` refuse
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    result = _git(repo_root, "worktree", "add", "--detach", "--quiet", str(target), ref, timeout=180)
+    if result.returncode != 0:
+        _kb._log.warning(
+            "kanban: could not materialise %s at %s in %s: %s",
+            target, ref, repo_root, (result.stderr or result.stdout or "").strip(),
+        )
+        return False
+    return True
+
+
+def _record_seed_event(conn: sqlite3.Connection, task_id: str, info: dict) -> None:
+    try:
+        with _kb.write_txn(conn):
+            _kb._append_event(conn, task_id, "workspace_seeded", info)
+    except (sqlite3.Error, OSError):
+        # Audit only — never block a spawn because the event row could not be
+        # written. Logged with the traceback so the missing row is diagnosable.
+        _kb._log.warning(
+            "kanban: workspace_seeded event for %s failed", task_id, exc_info=True,
+        )
+
+
+def seed_scratch_workspace(
+    conn: sqlite3.Connection, task: Task, path: Path | str, *, board: Optional[str] = None,
+) -> Optional[dict]:
+    """Seed an empty scratch workspace from the commit/branch the card records.
+
+    Returns the seed record (also written as a ``workspace_seeded`` event) or
+    ``None`` when the card records nothing to materialise — a card that has never
+    had a commit keeps an empty workspace. Raises ``ValueError`` when the card
+    *does* record a commit and no resolvable checkout can produce it: the
+    dispatcher turns that into a named spawn failure instead of starting a worker
+    in a directory that cannot contain the work it is asked to review.
+    """
+    task_id = str(getattr(task, "id", "") or "")
+    target = Path(path).expanduser()
+    try:
+        if target.is_dir() and any(target.iterdir()):
+            return None  # already materialised: never clobber a run's own files
+    except OSError:
+        return None
+    sha, branch = _kb.card_recorded_commit(conn, task_id)
+    if not sha and not branch:
+        return None
+    tried: list[str] = []
+    for repo_root in _kb.handoff_repo_candidates(conn, task_id):
+        tried.append(str(repo_root))
+        ref = _seed_ref(repo_root, sha, branch)
+        if ref is None or not _add_detached_worktree(repo_root, target, ref):
+            continue
+        info = {
+            "repo": str(repo_root),
+            "ref": ref,
+            "sha": sha or None,
+            "branch": branch or None,
+            "workspace": str(target),
+        }
+        _record_seed_event(conn, task_id, info)
+        _kb._log.info(
+            "kanban: materialised scratch workspace for %s from %s at %s", task_id, repo_root, ref,
+        )
+        return info
+    recorded = f"commit {sha}" if sha else f"branch {branch!r}"
+    raise ValueError(
+        f"task {task_id} records {recorded}, but no checkout on this host can "
+        f"materialise it (tried: {', '.join(tried) or 'no resolvable checkout'}). "
+        f"Register the repo in kanban.handoff_repos, or push the commit and retry."
+    )
 
 
 def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:

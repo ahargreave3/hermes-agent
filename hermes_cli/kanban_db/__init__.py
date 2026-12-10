@@ -2327,6 +2327,10 @@ def complete_task(
     # The same rule from the other side: a gated card cannot reach `done` without a
     # recorded verdict either, or the work strands with nothing for the gate to release.
     verdict_required_completion_gate(conn, task_id, force=force)
+    # A handoff or verdict that names a commit must name one the next run can obtain;
+    # an unpushed sha closes the card "verified" on work nobody else can see
+    # (t_aeebb446, t_28f572f8). Runs before the txn: it may fetch over the network.
+    commit_readable_handoff_gate(conn, task_id, metadata=metadata, force=force)
     _gate_undelivered_escalation(conn, task_id, force=force)
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
@@ -3454,6 +3458,10 @@ def request_review(
     # must be durable BEFORE anything can clean the scratch workspace up: for a
     # review-bound card the reviewer's completion is the cleanup trigger.
     metadata = _merge_completion_prose_artifacts(conn, task_id, metadata, summary=summary, result=None)
+    # The handoff claims a commit: refuse one no later run can obtain (t_aeebb446,
+    # t_28f572f8). Before the txn on purpose — this may fetch over the network, and
+    # holding the board lock for it would stall every dispatcher tick.
+    commit_readable_handoff_gate(conn, task_id, metadata=metadata, force=force)
     now = int(time.time())
     # Staged copies live outside the txn: a rollback after staging must not
     # leave orphans that make the retry stage ``name_1.ext`` beside them.
@@ -3798,19 +3806,18 @@ def _kanban_config() -> dict:
     """The effective ``kanban:`` config for this home (defaults are applied by the caller).
 
     A worker runs with its own home (``<root>/profiles/<name>``) and ``load_config`` reads
-    only that home's file, so a gate the operator registered once would otherwise be
-    invisible to every desk — the home where completions actually happen. So
-    ``release_gate_policies`` is inherited from the operator home unless the profile sets it
-    itself; an explicit ``[]`` therefore opts a profile out. This is the same inheritance
-    ``kanban.escalation_channels`` already uses for the same reason: one registry, several
-    homes.
+    only that home's file, so a registry the operator set once would otherwise be
+    invisible to every desk — the home where completions actually happen. Keys are
+    merged per key with the profile's own value winning: ``release_gate_policies`` and
+    ``handoff_repos`` therefore reach every desk from the operator home, while an
+    explicit ``[]`` in the profile still opts that key out. This is the same
+    inheritance ``kanban.escalation_channels`` uses for the same reason: one registry,
+    several homes.
     """
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
     own = _user_kanban_config(home)
-    if "release_gate_policies" in own:
-        return own
     inherited = _user_kanban_config(_operator_home(home))
     return {**inherited, **own} if inherited else own
 
@@ -3890,6 +3897,8 @@ def _declared_repo(conn: sqlite3.Connection, task_id: str) -> str:
             if declared:
                 return declared
     return ""
+
+
 
 
 def _workspace_gate(conn: sqlite3.Connection, task_id: str, policies: list):
@@ -4807,6 +4816,22 @@ from hermes_cli.kanban_db_workspace import (
     _is_managed_scratch_path,
     _managed_scratch_path_info,
     _scratch_workspace,
+)
+from hermes_cli.kanban_db_handoff import (
+    UnreadableCommitError,
+    _card_project_repo,
+    _declared_handoff_branch,
+    _declared_handoff_commit,
+    _git_net_out,
+    _git_toplevel_dir,
+    _project_repo_path,
+    _remote_tracking_contains,
+    _repo_remotes,
+    card_recorded_commit,
+    commit_readable_handoff_gate,
+    commit_readable_problems,
+    handoff_repo_candidates,
+    handoff_repos,
 )
 from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
 from hermes_cli.kanban_db_dispatch import (

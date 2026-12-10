@@ -344,3 +344,6 @@ infografico/
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+
+# End-to-end proof artefacts for scripts/proof_end_to_end.py (generated)
+/scripts/.proof/
