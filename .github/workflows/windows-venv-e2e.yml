@@ -74,6 +74,22 @@ jobs:
             tests/hermes_cli/test_gateway_identity_windows_live.py \
             tests/pm/test_held_entry_windows_live.py
 
+      - name: Run pre-suffix gateway launcher live E2E (#116157)
+        # Registers and deletes a REAL \Hermes_Gateway Scheduled Task, so the file is
+        # integration-marked (the OS lanes' selector drops it and pyproject's addopts deselect it)
+        # and refuses to run without HERMES_ALLOW_LIVE_TASKS=1. A throwaway runner has no live
+        # gateway boot task to clobber; a developer host does, and there it must never run.
+        # ``-m`` replaces pyproject's addopts, which deselect ``integration``.
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          bash scripts/run_tests.sh \
+            tests/hermes_cli/test_legacy_launchers_windows_live.py \
+            -- -m "platforms and integration" -v
+        env:
+          HERMES_ALLOW_LIVE_TASKS: '1'
+
       - name: Run PM store ACL live E2E (#122935)
         # An entry installed from this elevated session must stay readable and executable for
         # a standard-user token; independent of the lanes above.

@@ -118,6 +118,18 @@ touching that subsystem; assert against the gateway ANCESTOR found by
 argv, not the direct parent (the venv shim makes every spawn a
 launcher/worker chain).
 
+**A live probe that MUTATES a real host object needs two fences.** `platforms("windows")` says
+WHERE a file may run, not whether it is safe on that host: the pre-suffix launcher probe
+(`tests/hermes_cli/test_legacy_launchers_windows_live.py`) registers and deletes a REAL
+`\Hermes_Gateway` Scheduled Task, and on a developer host that task IS the live gateway boot task —
+a plain `pytest` rewrote it as a logon-only task pointing at a `pytest-of-*` temp launcher and then
+deleted it, so the next reboot came up with no gateway autostart at all (t_b259680b). Such a file
+therefore also carries a module-level `pytest.mark.integration` (pyproject's `addopts` deselect it
+and `list_os_marked_tests.py --skip-integration-modules` drops it from the OS lanes) AND an
+environment opt-in (`HERMES_ALLOW_LIVE_TASKS=1`, forwarded through `scripts/run_tests.sh`'s
+allowlist) that skips without it and fails BEFORE the first mutation when the real object already
+exists. Point that opt-in at a throwaway runner lane, never at a host somebody uses.
+
 **Use the marker, never a bare `skipif`.** `scripts/ci/list_os_marked_tests.py`
 decides which files an OS lane imports by resolving the quoted specs inside
 `platforms(...)` (`"posix"` reaches the macOS lane, `"not linux"` reaches

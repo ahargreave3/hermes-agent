@@ -345,6 +345,12 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 # These are test-infrastructure knobs, not credentials — same class as the
 # HERMES_RUN_SLOW_PET_TESTS / HERMES_E2E_BROWSER / HERMES_RUN_E2E opt-ins
 # forwarded below.
+#   * HERMES_ALLOW_LIVE_TASKS=1 opts a live test into MUTATING a real host
+#     object instead of skipping — today only the pre-suffix launcher probe
+#     (tests/hermes_cli/test_legacy_launchers_windows_live.py) registers and
+#     deletes a real Scheduled Task. Unset (the default everywhere, including
+#     every developer host) makes that file skip, so no run can rewrite the
+#     host's own gateway boot task (t_b259680b).
 # SSL_CERT_FILE/DIR are trust-store locations: the pinned interpreter's
 # OpenSSL has no compiled-in bundle path on NixOS, so network tests (PM
 # downloads, channel reads) need the host's pointer to verify TLS.
@@ -398,6 +404,7 @@ exec env -i \
   PYTHONHASHSEED=0 \
   PYTHONUTF8=1 \
   ${HERMES_RUN_SLOW_PET_TESTS:+HERMES_RUN_SLOW_PET_TESTS="$HERMES_RUN_SLOW_PET_TESTS"} \
+  ${HERMES_ALLOW_LIVE_TASKS:+HERMES_ALLOW_LIVE_TASKS="$HERMES_ALLOW_LIVE_TASKS"} \
   ${HERMES_E2E_BROWSER:+HERMES_E2E_BROWSER="$HERMES_E2E_BROWSER"} \
   ${HERMES_RUN_E2E:+HERMES_RUN_E2E="$HERMES_RUN_E2E"} \
   ${EXTRA_PYTHONPATH:+PYTHONPATH="$EXTRA_PYTHONPATH"} \
