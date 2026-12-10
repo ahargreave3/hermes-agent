@@ -111,7 +111,10 @@ def test_worker_for_another_profile_can_still_import_hermes(profile_b, tmp_path,
     """The routed-profile scrub strips Hermes-owned PYTHONPATH entries, but the worker IS Hermes
     (`-m hermes_cli.kanban_worker_client`): a PYTHONPATH-launched dispatcher must hand it a tree
     it can import, or it dies on `No module named 'hermes_cli'` before reaching the owner."""
-    repo_root = Path(kanban_db_dispatch.__file__).resolve().parent.parent
+    # Layout-stable checkout root: the dir holding pyproject.toml, so this keeps meaning the
+    # install tree whether kanban_db_dispatch is a module or a package.
+    repo_root = next(p for p in Path(kanban_db_dispatch.__file__).resolve().parents
+                     if (p / "pyproject.toml").is_file())
     monkeypatch.setenv("PYTHONPATH", str(repo_root))
     env = _spawn_env_for_profile_b(monkeypatch, tmp_path)
     assert str(repo_root) in env.get("PYTHONPATH", "").split(os.pathsep)

@@ -38,13 +38,13 @@
       "sha256": "01f89292bf5da4a6e43ed10608b90d88f41d2f93ac2cbba78d575c933942e408"
     },
     {
-      "file": "hermes_cli/kanban_db.py",
+      "file": "hermes_cli/kanban_db/__init__.py",
       "name": "_normalize_board_slug",
       "trusted_for": "Returns None or a value matching _BOARD_SLUG_RE; raises otherwise. hermes/py/path-injection treats its result as a safe path component.",
       "sha256": "b040a29f5858353fb7ff33a094015714c7f01d30e25b1e4db73fa3f8482a1228"
     },
     {
-      "file": "hermes_cli/kanban_db.py",
+      "file": "hermes_cli/kanban_db/__init__.py",
       "name": "_BOARD_SLUG_RE",
       "trusted_for": "Anchored pattern with no path separator or dot; the check _normalize_board_slug relies on.",
       "sha256": "059b55f07cee2088b9fae1191fd9e8034544224990f7104cc14b1f40bdb6e9bb"

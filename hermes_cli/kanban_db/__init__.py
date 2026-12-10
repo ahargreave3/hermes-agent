@@ -35,92 +35,48 @@ from hermes_cli.kanban_block_cause import BLOCK_CAUSES, derived_resolution
 from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
+from hermes_cli.kanban_db.gitio import _git_ok, _git_out
+from hermes_cli.kanban_db.ids import _claimer_id, _host_prefix, _new_task_id
+from hermes_cli.kanban_db.models import (
+    _TASK_EMPTY_IS_NULL_COLUMNS,
+    _TASK_EPOCH_COLUMNS,
+    _TASK_OPTIONAL_COLUMNS,
+    _TASK_REQUIRED_COLUMNS,
+    Attachment,
+    Comment,
+    Event,
+    Run,
+    Task,
+)
+from hermes_cli.kanban_db.rows import (
+    _env_int,
+    _first_line,
+    _json_dict,
+    _json_or,
+    _json_or_null,
+    _lossy_text,
+    _opt_int,
+    _row_get,
+    _to_epoch,
+)
+from hermes_cli.kanban_db.schema import SCHEMA_SQL
+
 _log = logging.getLogger(__name__)
 
 
-# --- Shared micro-helpers (row access, JSON, env, git) ---
-
-def _lossy_text(value: Any) -> Any:
-    """``bytes`` -> ``str`` with U+FFFD for undecodable sequences; anything else passes through.
-
-    Installed as every board connection's ``text_factory`` (a TEXT cell holding
-    invalid UTF-8 otherwise aborts the whole ``fetchall`` with "Could not decode
-    to UTF-8") and applied to BLOB-typed cells in the ``from_row`` constructors
-    (task, comment, event, run), so one
-    corrupt row degrades to replacement characters instead of taking the board
-    listing down."""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
 
 
-def _row_get(row: Any, col: str, default: Any = None) -> Any:
-    """``row[col]`` tolerant of the column being absent from the SELECT / schema."""
-    if row is None or col not in row.keys():
-        return default
-    return row[col]
 
 
-def _json_or(value: Any, default: Any = None) -> Any:
-    """Decode a JSON text column; any decode failure or empty value yields ``default``."""
-    if not value:
-        return default
-    try:
-        return json.loads(value)
-    except Exception:
-        return default
 
 
-def _json_dict(value: Any) -> dict:
-    """Decode a JSON text column that must be an object; anything else yields ``{}``."""
-    parsed = _json_or(value, {})
-    return parsed if isinstance(parsed, dict) else {}
 
 
-def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
-    """Integer env override: absent/empty/non-integer/below ``minimum`` falls back to ``default``."""
-    raw = os.environ.get(name, "").strip()
-    if raw:
-        try:
-            parsed = int(raw)
-        except ValueError:
-            return default
-        if parsed >= minimum:
-            return parsed
-    return default
 
 
-def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
-    """Run ``git -C cwd args`` and return stripped stdout, or ``None`` on any failure / empty output."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(cwd), *args],
-            capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, check=False,
-        )
-    except Exception:
-        return None
-    if result.returncode != 0:
-        return None
-    return (result.stdout or "").strip() or None
 
 
-def _git_ok(cwd: Path, *args: str, timeout: int = 30) -> bool:
-    """Run ``git -C cwd args`` and report the exit status.
 
-    ``_git_out`` cannot answer existence questions: ``git cat-file -e`` and
-    ``git merge-base --is-ancestor`` are silent on success, so an empty stdout
-    means "yes" there and "failed" for every other consumer.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(cwd), *args],
-            capture_output=True, stdin=subprocess.DEVNULL, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout, check=False,
-        )
-    except Exception:
-        return False
-    return result.returncode == 0
 
 
 # --- Constants ---
@@ -620,445 +576,30 @@ def worker_logs_dir(board: Optional[str] = None) -> Path:
     return _board_path(None, board, ("kanban", "logs"), "logs")
 
 
-# --- Data classes ---
 
-@dataclass
-class Task:
-    """In-memory view of a row from the ``tasks`` table."""
-
-    id: str
-    title: str
-    body: Optional[str]
-    assignee: Optional[str]
-    status: str
-    priority: int
-    created_by: Optional[str]
-    created_at: Optional[int]  # None only for an unparseable stamp
-    started_at: Optional[int]
-    completed_at: Optional[int]
-    workspace_kind: str
-    workspace_path: Optional[str]
-    claim_lock: Optional[str]
-    claim_expires: Optional[int]
-    tenant: Optional[str]
-    branch_name: Optional[str] = None
-    project_id: Optional[str] = None
-    result: Optional[str] = None
-    idempotency_key: Optional[str] = None
-    # Column semantics: see SCHEMA_SQL.
-    consecutive_failures: int = 0
-    worker_pid: Optional[int] = None
-    last_failure_error: Optional[str] = None
-    max_runtime_seconds: Optional[int] = None
-    last_heartbeat_at: Optional[int] = None
-    current_run_id: Optional[int] = None
-    workflow_template_id: Optional[str] = None
-    current_step_key: Optional[str] = None
-    skills: Optional[list] = None            # None = defaults only; [] = explicitly none
-    model_override: Optional[str] = None
-    provider_override: Optional[str] = None  # provider ``model_override`` belongs to
-    reasoning_effort: Optional[str] = None   # VALID_REASONING_EFFORTS | "none"; NULL = profile's
-    # Breaker trip count; None -> ``kanban.failure_limit`` -> DEFAULT_FAILURE_LIMIT.
-    max_retries: Optional[int] = None
-    # ``/goal``-style loop: a judge re-checks each turn IN THE SAME SESSION until
-    # done / budget exhausted (-> kanban_block); ``goal_max_turns`` None -> goals default.
-    goal_mode: bool = False
-    goal_max_turns: Optional[int] = None
-    session_id: Optional[str] = None         # originating HERMES_SESSION_ID; NULL from CLI/dashboard
-    # VALID_BLOCK_KINDS or None (legacy); kept across unblock so a same-kind re-block reads as a loop.
-    block_kind: Optional[str] = None
-    block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
-    # The block RECORD: what stopped it and what unblocks it, in one sentence each.
-    # ``block_cause`` is one of ``kanban_block_cause.BLOCK_CAUSES`` (NULL = legacy
-    # block, classified at render time); ``block_resolution`` is NULL on cards
-    # parked before the record existed (rendered as "no resolution recorded").
-    block_cause: Optional[str] = None
-    block_reason: Optional[str] = None
-    block_resolution: Optional[str] = None
-    completion_contract: Optional[str] = None
-    scheduled_until: Optional[int] = None    # epoch wake deadline of a ``scheduled`` park
-
-    @classmethod
-    def from_row(cls, row: sqlite3.Row) -> Task:
-        g = lambda col, default=None: _lossy_text(_row_get(row, col, default))
-        parsed = _json_or(g("skills"))
-        skills_value = [str(s) for s in parsed if s] if isinstance(parsed, list) else None
-        return cls(
-            **{col: _lossy_text(row[col]) for col in _TASK_REQUIRED_COLUMNS},
-            **{col: _to_epoch(g(col)) for col in _TASK_EPOCH_COLUMNS},  # outside writers may store text: epoch or None
-            **{col: g(col) for col in _TASK_OPTIONAL_COLUMNS},
-            **{col: g(col) or None for col in _TASK_EMPTY_IS_NULL_COLUMNS},
-            # Pre-migration fallbacks (spawn_failures / last_spawn_error) are only
-            # reachable on a DB never opened since the rename migration landed.
-            consecutive_failures=g("consecutive_failures", g("spawn_failures", 0)),
-            last_failure_error=g("last_failure_error", g("last_spawn_error")),
-            skills=skills_value,
-            goal_mode=bool(g("goal_mode")),
-            block_recurrences=int(g("block_recurrences") or 0),
-        )
 
 
 # Columns every schema version has (KeyError if the SELECT omitted them).
-_TASK_REQUIRED_COLUMNS = (
-    "id", "title", "body", "assignee", "status", "priority", "created_by",
-    "workspace_kind", "workspace_path", "claim_lock",
-)
-_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at", "scheduled_until")
 # Later-added columns read as NULL when absent from the row.
-_TASK_OPTIONAL_COLUMNS = (
-    "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
-    "max_runtime_seconds", "current_run_id", "workflow_template_id",
-    "current_step_key", "max_retries", "session_id", "completion_contract",
-)
 # Text columns where "" is stored/read as "not set".
-_TASK_EMPTY_IS_NULL_COLUMNS = (
-    "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
-    "block_cause", "block_reason", "block_resolution",
-)
 
 
-@dataclass
-class Run:
-    """One attempt at a task (``task_runs`` row): opened on claim, closed on
-    complete/block/crash/timeout/reclaim; carries the handoff summary."""
-
-    id: int
-    task_id: str
-    profile: Optional[str]
-    step_key: Optional[str]
-    status: str
-    claim_lock: Optional[str]
-    claim_expires: Optional[int]
-    worker_pid: Optional[int]
-    max_runtime_seconds: Optional[int]
-    last_heartbeat_at: Optional[int]
-    started_at: int
-    ended_at: Optional[int]
-    outcome: Optional[str]
-    summary: Optional[str]
-    metadata: Optional[dict]
-    error: Optional[str]
-
-    @classmethod
-    def from_row(cls, row: sqlite3.Row) -> Run:
-        return cls(
-            **{
-                col: _lossy_text(row[col]) for col in (
-                    "task_id", "profile", "step_key", "status", "claim_lock",
-                    "worker_pid", "max_runtime_seconds", "outcome", "summary", "error",
-                )
-            },
-            **{col: _to_epoch(row[col]) for col in ("claim_expires", "last_heartbeat_at", "ended_at")},
-            id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
-            metadata=_json_or(_lossy_text(row["metadata"])),
-        )
 
 
-@dataclass
-class Comment:
-    id: int
-    task_id: str
-    author: str
-    body: str
-    created_at: int
-
-    @classmethod
-    def from_row(cls, r: sqlite3.Row) -> Comment:
-        return cls(
-            id=r["id"], task_id=r["task_id"], author=_lossy_text(r["author"]),
-            body=_lossy_text(r["body"]), created_at=_to_epoch(r["created_at"]) or 0,
-        )
 
 
-@dataclass
-class Attachment:
-    """In-memory view of a row from the ``task_attachments`` table."""
-
-    id: int
-    task_id: str
-    filename: str
-    stored_path: str
-    content_type: Optional[str]
-    size: int
-    uploaded_by: Optional[str]
-    created_at: int
-
-    @classmethod
-    def from_row(cls, r: sqlite3.Row) -> Attachment:
-        return cls(
-            id=r["id"], task_id=r["task_id"], filename=r["filename"],
-            stored_path=r["stored_path"], content_type=r["content_type"],
-            size=r["size"] or 0, uploaded_by=r["uploaded_by"], created_at=_to_epoch(r["created_at"]) or 0,
-        )
 
 
-@dataclass
-class Event:
-    id: int
-    task_id: str
-    kind: str
-    payload: Optional[dict]
-    created_at: int
-    run_id: Optional[int] = None
-
-    @classmethod
-    def from_row(cls, row: sqlite3.Row) -> Event:
-        run_id = _row_get(row, "run_id")
-        return cls(
-            id=row["id"], task_id=row["task_id"], kind=_lossy_text(row["kind"]),
-            payload=_json_or(_lossy_text(row["payload"])), created_at=_to_epoch(row["created_at"]) or 0,
-            run_id=_opt_int(run_id),
-        )
 
 
-# --- Schema ---
-
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS tasks (
-    id                   TEXT PRIMARY KEY,
-    title                TEXT NOT NULL,
-    body                 TEXT,
-    assignee             TEXT,
-    status               TEXT NOT NULL,
-    priority             INTEGER DEFAULT 0,
-    created_by           TEXT,
-    created_at           INTEGER NOT NULL,
-    started_at           INTEGER,
-    completed_at         INTEGER,
-    workspace_kind       TEXT NOT NULL DEFAULT 'scratch',
-    workspace_path       TEXT,
-    branch_name          TEXT,
-    -- Optional link to a first-class Project (hermes_cli/projects_db). When set,
-    -- the task's worktree is anchored under the project's primary repo with a
-    -- deterministic branch name instead of a random wt/<task-id> fallback.
-    project_id           TEXT,
-    claim_lock           TEXT,
-    claim_expires        INTEGER,
-    tenant               TEXT,
-    result               TEXT,
-    idempotency_key      TEXT,
-    -- Unified consecutive-failure counter. Incremented on spawn
-    -- failure, timeout, or crash; reset only on successful completion.
-    -- The circuit breaker in _record_task_failure trips when this
-    -- exceeds DEFAULT_FAILURE_LIMIT consecutive non-successes.
-    consecutive_failures INTEGER NOT NULL DEFAULT 0,
-    worker_pid           INTEGER,
-    -- Restart-stable fingerprint of worker_pid ("<boot/instantiation epoch>|<start time>",
-    -- kanban_db_dispatch._process_fingerprint) recorded at spawn: liveness and kills require pid
-    -- AND fingerprint to agree, so a PID recycled after a reboot is never read as our worker or
-    -- signalled. NULL = legacy row (pre-fingerprint spawn); 'unverified' = capture failed at
-    -- spawn (held while live, never signalled). Column keeps its INTEGER affinity for the
-    -- start-time-only integer values older rows carry.
-    worker_started_at    INTEGER,
-    -- Short excerpt of the most recent failure's error text.
-    last_failure_error   TEXT,
-    max_runtime_seconds  INTEGER,
-    last_heartbeat_at    INTEGER,
-    -- Pointer into task_runs for the currently-active run (NULL if no
-    -- run is in-flight). Denormalised for cheap reads.
-    current_run_id       INTEGER,
-    -- Forward-compat for v2 workflow routing. In v1 the kernel writes
-    -- these when the task is opted into a template but otherwise ignores
-    -- them; the dispatcher doesn't consult them for routing yet.
-    workflow_template_id TEXT,
-    current_step_key     TEXT,
-    -- Force-loaded skills for the worker on this task, stored as JSON.
-    -- Passed to the worker via `--skills`. NULL or empty array = no extras.
-    skills               TEXT,
-    -- Per-task model override. When set, the dispatcher passes -m <model>
-    -- to the worker, overriding the profile's default model. NULL = use
-    -- the profile default.
-    model_override       TEXT,
-    -- Provider the model override belongs to. When set (alongside
-    -- model_override), the dispatcher passes --provider <name> so the
-    -- worker resolves the model against the right backend instead of the
-    -- profile's configured provider. NULL = profile provider.
-    provider_override    TEXT,
-    -- Per-task reasoning effort for the worker (minimal|low|medium|high|
-    -- xhigh|max|ultra, or 'none' for thinking off). When set, the dispatcher
-    -- passes --reasoning <level> so the worker runs at that depth regardless
-    -- of the profile's agent.reasoning_effort. NULL = profile setting.
-    reasoning_effort     TEXT,
-    -- Per-task override for the consecutive-failure circuit breaker.
-    -- The value is the failure count at which the breaker trips — e.g.
-    -- ``max_retries=1`` blocks on the first failure. NULL (the common
-    -- case) falls through to the dispatcher-level ``kanban.failure_limit``
-    -- config and then ``DEFAULT_FAILURE_LIMIT``.
-    max_retries          INTEGER,
-    -- When 1, the dispatched worker runs in a Ralph-style goal loop: an
-    -- auxiliary judge re-evaluates the worker's response against the
-    -- card title/body after each turn and feeds a continuation prompt
-    -- back into the SAME session until the judge agrees the work is done
-    -- or ``goal_max_turns`` is exhausted. NULL/0 = classic single-shot
-    -- worker (the default).
-    goal_mode            INTEGER NOT NULL DEFAULT 0,
-    -- Goal-loop turn budget for ``goal_mode`` workers. NULL = use the
-    -- goals-engine default.
-    goal_max_turns       INTEGER,
-    -- Originating chat/agent session id when the task was created from
-    -- inside an agent loop that propagated ``HERMES_SESSION_ID``. NULL
-    -- for tasks created from the CLI, dashboard, or any path that doesn't
-    -- set the env var, and for an id with no ``sessions`` row in this
-    -- profile's state.db (kanban_create verifies before stamping). Indexed
-    -- so per-session list queries stay cheap on larger boards.
-    session_id           TEXT,
-    -- Typed block reason set by ``block_task`` (one of VALID_BLOCK_KINDS, or
-    -- NULL for legacy/un-typed blocks). Drives routing: ``dependency`` never
-    -- sits in ``blocked`` (goes to ``todo`` for parent-gating); the others go
-    -- to ``blocked`` for a human. Preserved across unblock so a re-block for
-    -- the SAME kind can be recognised as a loop.
-    block_kind           TEXT,
-    -- Unblock-loop counter. Incremented each time a task is re-blocked for the
-    -- same truly-blocked reason after having been unblocked. When it reaches
-    -- BLOCK_RECURRENCE_LIMIT the task is routed to ``triage`` instead of
-    -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
-    -- successful completion — NOT on unblock (resetting on unblock is exactly
-    -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0,
-    -- Wake deadline (epoch) set by ``schedule_task`` from ``--until`` / a
-    -- SCHEDULED_UNTIL marker; the dispatcher tick wakes due parks. NULL =
-    -- event-park, woken only by unblock.
-    scheduled_until      INTEGER,
-    -- What stopped it, as data rather than prose: one of
-    -- ``kanban_block_cause.BLOCK_CAUSES``. NULL on cards parked before the record
-    -- existed (rendered by classifying the stored failure error).
-    block_cause          TEXT,
-    -- One sentence: what stopped the card. Written by ``block_task`` (worker,
-    -- dispatcher breaker, escalation) so the board never shows a category
-    -- ("Agent crash") where a cause was knowable.
-    block_reason         TEXT,
-    -- One sentence: the exact action that unblocks it, and whose it is. NULL on
-    -- legacy blocks — rendered as "no resolution recorded", never an empty row.
-    block_resolution     TEXT
-);
-
-CREATE TABLE IF NOT EXISTS task_links (
-    parent_id  TEXT NOT NULL,
-    child_id   TEXT NOT NULL,
-    PRIMARY KEY (parent_id, child_id)
-);
-
-CREATE TABLE IF NOT EXISTS task_comments (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id    TEXT NOT NULL,
-    author     TEXT NOT NULL,
-    body       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS task_events (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id    TEXT NOT NULL,
-    run_id     INTEGER,
-    kind       TEXT NOT NULL,
-    payload    TEXT,
-    created_at INTEGER NOT NULL
-);
-
--- Historical attempt record. Each time the dispatcher claims a task, a
--- new row is created here; claim state, PID, heartbeat, runtime cap,
--- and structured summary all live on the run, not the task. Multiple
--- rows per task id when the task was retried after crash/timeout/block.
--- v2 of the kanban schema will use ``step_key`` to drive per-stage
--- workflow routing; in v1 the column is nullable and unused (kernel
--- ignores it).
-CREATE TABLE IF NOT EXISTS task_runs (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id             TEXT NOT NULL,
-    profile             TEXT,
-    step_key            TEXT,
-    status              TEXT NOT NULL,
-    -- status: running | done | blocked | crashed | timed_out | failed | released
-    claim_lock          TEXT,
-    claim_expires       INTEGER,
-    worker_pid          INTEGER,
-    -- Spawn-time start fingerprint of worker_pid (see tasks.worker_started_at). Retained with
-    -- worker_pid after the run ends so a worker that outlives its terminal transition can
-    -- still be found and reaped; NULL = legacy row, never signalled.
-    worker_started_at   INTEGER,
-    max_runtime_seconds INTEGER,
-    last_heartbeat_at   INTEGER,
-    started_at          INTEGER NOT NULL,
-    ended_at            INTEGER,
-    outcome             TEXT,
-    -- outcome: completed | blocked | crashed | timed_out | spawn_failed |
-    --          gave_up | reclaimed | (null while still running)
-    summary             TEXT,
-    metadata            TEXT,
-    error               TEXT
-);
-
--- Files attached to a task (PDFs, images, source documents). The blob
--- lives on disk under ``attachments_root(board)/<task_id>/<stored_name>``;
--- this row carries metadata + the absolute ``stored_path`` so the
--- dashboard can list/download and ``build_worker_context`` can surface
--- the absolute path to the worker (which has full file-tool access). See
--- #35338.
-CREATE TABLE IF NOT EXISTS task_attachments (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id      TEXT NOT NULL,
-    filename     TEXT NOT NULL,
-    stored_path  TEXT NOT NULL,
-    content_type TEXT,
-    size         INTEGER NOT NULL DEFAULT 0,
-    uploaded_by  TEXT,
-    created_at   INTEGER NOT NULL
-);
-
--- Subscription from a gateway source (platform + chat + thread) to a
--- task. The gateway's kanban-notifier watcher tails task_events and
--- pushes ``completed`` / ``blocked`` / ``spawn_auto_blocked`` events to
--- the original requester so human-in-the-loop workflows close the loop.
-CREATE TABLE IF NOT EXISTS kanban_notify_subs (
-    task_id       TEXT NOT NULL,
-    platform      TEXT NOT NULL,
-    chat_id       TEXT NOT NULL,
-    thread_id     TEXT NOT NULL DEFAULT '',
-    user_id       TEXT,
-    user_id_alt   TEXT,
-    chat_type     TEXT,
-    notifier_profile TEXT,
-    delivery_mode TEXT NOT NULL DEFAULT 'notify',
-    delivery_metadata TEXT,
-    created_at    INTEGER NOT NULL,
-    last_event_id INTEGER NOT NULL DEFAULT 0,
-    last_ping_event_id INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (task_id, platform, chat_id, thread_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
-CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
-CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
-CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
-CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
-CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
-"""
 
 
-# --- ID generation ---
-
-def _new_task_id() -> str:
-    """``t_`` + 4 hex bytes (collision ~1e-3 at 100k tasks; 2 bytes would hit 50%
-    by 10k). Idempotency belongs to ``idempotency_key``, not id uniqueness."""
-    return "t_" + secrets.token_hex(4)
 
 
-def _claimer_id() -> str:
-    """Return a ``host:pid`` string that identifies this claimer."""
-    import socket
-    try:
-        host = socket.gethostname() or "unknown"
-    except Exception:
-        host = "unknown"
-    return f"{host}:{os.getpid()}"
 
 
-def _host_prefix() -> str:
-    """``"<host>:"`` prefix shared by every claim lock issued from this host."""
-    return f"{_claimer_id().split(':', 1)[0]}:"
+
+
 
 
 # --- Task creation / mutation ---
@@ -1901,20 +1442,10 @@ def _end_run(
     return run_id
 
 
-def _first_line(text: Optional[str], limit: int) -> str:
-    """First non-blank-stripped line of ``text`` capped at ``limit`` chars; "" when empty."""
-    lines = (text or "").strip().splitlines()
-    return lines[0][:limit] if lines else ""
 
 
-def _opt_int(value: Any) -> Optional[int]:
-    """``int(value)`` or ``None`` when ``value`` is ``None`` (NULL column passthrough)."""
-    return int(value) if value is not None else None
 
 
-def _json_or_null(obj: Any) -> Optional[str]:
-    """JSON text for a payload/metadata column; falsy -> NULL."""
-    return json.dumps(obj, ensure_ascii=False) if obj else None
 
 
 def _task_status(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
@@ -3077,7 +2608,9 @@ def _verdict_repo(conn: sqlite3.Connection, task_id: str) -> Optional[Path]:
     for candidate in _verdict_repo_candidates(conn, task_id):
         try:
             key = os.path.normcase(os.path.abspath(candidate))
-        except Exception:
+        except (OSError, ValueError):
+            # A declared path os cannot even normalise (embedded NUL, absurd length) names no
+            # checkout: skip that candidate and keep looking rather than failing the verdict.
             continue
         if key in seen or not os.path.isdir(candidate):
             continue
@@ -5038,26 +4571,6 @@ def _counts_by_assignee(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
     return counts
 
 
-def _to_epoch(val) -> Optional[int]:
-    """Epoch seconds from int/float/numeric string/ISO-8601; None for empty/invalid."""
-    if val is None:
-        return None
-    if isinstance(val, (int, float)):
-        return int(val)
-    s = str(val).strip()
-    if not s:
-        return None
-    try:
-        return int(s)
-    except ValueError:
-        pass
-    # ISO-8601 fallback (e.g. '2026-05-10T15:00:00Z')
-    try:
-        from datetime import datetime
-        dt = datetime.fromisoformat(s)
-        return int(dt.timestamp())
-    except (ValueError, OSError):
-        return None
 
 
 def task_age(task: Task) -> dict:
