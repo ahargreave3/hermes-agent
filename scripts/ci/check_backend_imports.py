@@ -39,6 +39,14 @@ _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "tests"}
 _ALLOWED: dict[str, str] = {
     "hermes_state_loop_guard.py": "the debug loop guard wraps the backend holder's two choke points",
     "tools/session_search_tool.py": "the browse-preview redactor recognises the backend's preview cut by its length",
+    # The entry below tests a KANBAN path against the state-db guard's own two predicates, so it
+    # cannot go through a store door (`open_persistence*`) — there is no store to open, the question
+    # is asked before one exists. The import is deferred to the refusal itself so that `persistence`
+    # (a heavy package) never joins this module's import graph, and the guard's behaviour is pinned
+    # by tests/hermes_cli/test_kanban_live_board_guard.py. Moving the predicates to a non-backend
+    # module is the fix that would retire this entry; it is a guard-boundary change, not a lint fix.
+    "hermes_cli/kanban_db_connect.py":
+        "the live-board refusal asks the state-db guard's own predicates, before any store exists",
 }
 _BACKEND_DIR = "persistence/sqlite"
 _HOME_READERS = frozenset({
