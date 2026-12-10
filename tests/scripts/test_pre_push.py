@@ -645,3 +645,35 @@ def test_oxlint_job_passes_when_every_changed_file_is_ignored_by_the_workspace_c
     (job,) = [j for j in jobs if j.label.startswith("oxlint (shared")]
     proc = subprocess.run(job.argv, cwd=job.cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _landing_repo(tmp_path: Path) -> tuple[Path, str, str, str]:
+    """`origin/main` (upstream mirror), `fork/main` one commit later, and a pushed tip."""
+    repo = _init_repo(tmp_path)
+    upstream = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", upstream)
+    (repo / "pkg/b.py").write_text("def b() -> int:\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "pkg/b.py")
+    _git(repo, "commit", "-q", "-m", "landed")
+    landed = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/fork/main", landed)
+    (repo / "pkg/c.py").write_text("def c() -> int:\n    return 3\n", encoding="utf-8")
+    _git(repo, "add", "pkg/c.py")
+    _git(repo, "commit", "-q", "-m", "tip")
+    return repo, upstream, landed, _git(repo, "rev-parse", "HEAD")
+
+
+def test_push_base_prefers_the_landing_base_key(tmp_path):
+    """The hook judged this estate against the upstream mirror: wrong base, wrong verdicts."""
+    repo, upstream, landed, tip = _landing_repo(tmp_path)
+    assert pre_push._resolve_push_base(repo, None, tip, "0" * 40) == upstream  # today's behaviour
+    _git(repo, "config", "hermes.landingBase", "fork/main")
+    assert pre_push._resolve_push_base(repo, None, tip, "0" * 40) == landed
+    assert pre_push._try_default_base(repo, tip) == pre_push.gitio.Base("fork/main", landed)
+
+
+def test_push_reports_the_base_it_judged_against(tmp_path, capsys):
+    repo, _upstream, landed, _tip = _landing_repo(tmp_path)
+    _git(repo, "config", "hermes.landingBase", "fork/main")
+    assert pre_push.main(["--repo", str(repo), "--dry-run"]) == 0
+    assert f"pre-push: base fork/main ({landed[:12]})" in capsys.readouterr().out
