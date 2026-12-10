@@ -129,15 +129,16 @@ def test_one_failed_launch_file_is_a_followup_and_the_other_profiles_are_still_r
 def test_windows_launcher_scripts_are_rewritten_when_their_contents_drift(tmp_path, monkeypatch):
     """The task XML can match the template while the .cmd/.vbs it runs still name an older command."""
     from hermes_cli import update_launch_files
+    from hermes_cli.gateway_windows import launchers
 
     script = tmp_path / "gateway-service" / "Hermes_Gateway.cmd"
     script.parent.mkdir()
-    monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
-    monkeypatch.setattr(gateway_windows, "get_task_script_path", lambda: script)
+    monkeypatch.setattr(launchers, "_assert_windows", lambda: None)
+    monkeypatch.setattr(launchers, "get_task_script_path", lambda: script)
     monkeypatch.setattr(gateway_windows, "is_installed", lambda: True)
-    monkeypatch.setattr(gateway_windows, "_launcher_settings",
+    monkeypatch.setattr(launchers, "_launcher_settings",
                         lambda: ("C:\\hermes\\venv\\Scripts\\python.exe", "C:\\hermes", "C:\\hermes", ""))
-    monkeypatch.setattr(gateway_windows, "_resolve_detached_python",
+    monkeypatch.setattr(launchers, "_resolve_detached_python",
                         lambda python: (python, Path("C:\\hermes\\venv"), []))
 
     gateway_windows._write_task_script()

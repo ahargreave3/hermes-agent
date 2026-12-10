@@ -169,16 +169,17 @@ def test_a_gateway_started_by_a_scheduled_task_or_the_startup_fallback_names_its
     import sys
 
     from hermes_cli import gateway_windows
+    from hermes_cli.gateway_windows import launchers
     from hermes_platform.resolver import known_dirs
 
     def launcher(home: Path) -> Path:  # the .cmd wrapper _write_task_script leaves in the home, gateway.vbs beside it
         script = home / "gateway-service" / "Hermes_Gateway.cmd"
         script.parent.mkdir(parents=True)
-        monkeypatch.setattr(gateway_windows, "get_task_script_path", lambda: script)
-        monkeypatch.setattr(gateway_windows, "_launcher_settings", lambda: (sys.executable, str(home), str(home), ""))
+        monkeypatch.setattr(launchers, "get_task_script_path", lambda: script)
+        monkeypatch.setattr(launchers, "_launcher_settings", lambda: (sys.executable, str(home), str(home), ""))
         return gateway_windows._write_task_script()
 
-    monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
+    monkeypatch.setattr(launchers, "_assert_windows", lambda: None)
     by_task, by_startup = tmp_path / "task home 方舟", tmp_path / "startup home Usuário"
     startup = tmp_path / "Startup" / "Hermes_Gateway.vbs"
     monkeypatch.setattr(gateway_windows, "get_startup_entry_path", lambda: startup)

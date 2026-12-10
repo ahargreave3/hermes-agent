@@ -420,8 +420,10 @@ def test_install_scheduled_task_retries_only_when_nothing_is_registered(monkeypa
 def test_gateway_vbs_script_is_console_less(monkeypatch):
     """The .vbs launcher must avoid cmd.exe entirely and Run pythonw hidden
     (issue #45599 fix A: no console -> no logon CTRL_CLOSE_EVENT / 0xC000013A)."""
+    from hermes_cli.gateway_windows import launchers
+
     monkeypatch.setattr(
-        gateway_windows,
+        launchers,
         "_resolve_detached_python",
         lambda exe: (r"C:\venv\Scripts\pythonw.exe", Path(r"C:\venv"), []),
     )
